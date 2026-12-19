@@ -1,0 +1,156 @@
+name: PR owner gate & auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: pr-owner-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  authorize-and-automerge:
+    name: Verify owner approval & queue auto-merge
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate @rdougla3 authorship or approval and enable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          EVENT_NAME: ${{ github.event_name }}
+          REQUIRED_OWNER: rdougla3
+        run: |
+          node - <<'EOF'
+          const { execFileSync, spawnSync } = require("node:child_process");
+
+          const repo = process.env.REPO;
+          const prNumber = process.env.PR_NUMBER;
+          const prAuthor = (process.env.PR_AUTHOR || "").trim().toLowerCase();
+          const headSha = (process.env.HEAD_SHA || "").trim();
+          const baseRef = (process.env.BASE_REF || "").trim();
+          const isFork = process.env.IS_FORK === "true";
+          const isDraft = process.env.IS_DRAFT === "true";
+          const eventName = process.env.EVENT_NAME || "";
+          const owner = (process.env.REQUIRED_OWNER || "rdougla3").trim().toLowerCase();
+
+          // On fork `pull_request` runs, GITHUB_TOKEN is read-only and cannot write commit statuses;
+          // leaving the required "Owner Authorization" status unset blocks merging until @rdougla3
+          // submits an approving review (which runs `pull_request_review` from the base branch with write scope).
+          if (eventName === "pull_request" && isFork && prAuthor !== owner) {
+            console.log(`Fork PR by @${prAuthor} — awaiting @${owner} review to grant Owner Authorization.`);
+            process.exit(0);
+          }
+
+          let state = "failure";
+          let description = `Awaiting approval from @${owner}`;
+
+          if (prAuthor === owner) {
+            state = "success";
+            description = `Pull request created by @${owner}`;
+          } else {
+            const raw = execFileSync(
+              "gh",
+              ["api", "--paginate", "--slurp", `repos/${repo}/pulls/${prNumber}/reviews`],
+              { encoding: "utf8" },
+            );
+            const pages = JSON.parse(raw);
+            const reviews = Array.isArray(pages) ? pages.flat() : [];
+            const decisive = reviews.filter((review) => {
+              const reviewer = (review?.user?.login || "").trim().toLowerCase();
+              return (
+                reviewer === owner &&
+                ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review?.state)
+              );
+            });
+            const latest = decisive.at(-1);
+            if (latest?.state === "APPROVED" && latest?.commit_id === headSha) {
+              state = "success";
+              description = `Approved by @${owner}`;
+            } else if (latest?.state === "APPROVED") {
+              state = "failure";
+              description = `New commits pushed after @${owner} approval — re-approval required`;
+            }
+          }
+
+          execFileSync(
+            "gh",
+            [
+              "api",
+              "--method",
+              "POST",
+              `repos/${repo}/statuses/${headSha}`,
+              "-f",
+              `state=${state}`,
+              "-f",
+              "context=Owner Authorization",
+              "-f",
+              `description=${description}`,
+            ],
+            { stdio: "inherit" },
+          );
+
+          if (state !== "success" || isDraft) {
+            if (isDraft) {
+              console.log("PR is currently a draft — skipping auto-merge until marked ready for review.");
+            }
+            process.exit(0);
+          }
+
+          // Enable GitHub auto-merge (merges automatically as soon as required CI checks pass).
+          console.log(`Enabling squash auto-merge for eligible PR #${prNumber}...`);
+          const autoRes = spawnSync(
+            "gh",
+            ["pr", "merge", prNumber, "--repo", repo, "--auto", "--squash"],
+            { encoding: "utf8" },
+          );
+
+          if (autoRes.status === 0) {
+            console.log(autoRes.stdout || `Queued auto-merge for PR #${prNumber}.`);
+            process.exit(0);
+          }
+
+          const errText = `${autoRes.stdout || ""}\n${autoRes.stderr || ""}`;
+          // When all required status checks are ALREADY green ("clean status"), GitHub rejects `--auto`
+          // because the PR can be merged immediately. Fall back to direct squash merge + CD dispatch.
+          if (/clean status|already.*mergeable/i.test(errText)) {
+            console.log("All required checks are already green — merging PR immediately...");
+            const directRes = spawnSync(
+              "gh",
+              ["pr", "merge", prNumber, "--repo", repo, "--squash"],
+              { encoding: "utf8" },
+            );
+            if (directRes.status === 0) {
+              console.log(directRes.stdout || `Merged PR #${prNumber}.`);
+              if (baseRef === "main") {
+                // Merges performed with GITHUB_TOKEN suppress `on: push`, so dispatch CD explicitly.
+                spawnSync(
+                  "gh",
+                  ["workflow", "run", "publish-vscode.yml", "--repo", repo, "--ref", "main"],
+                  { stdio: "inherit" },
+                );
+              }
+              process.exit(0);
+            }
+            console.warn("Direct merge did not complete:", directRes.stderr || directRes.stdout);
+          } else {
+            console.warn("Could not enable auto-merge:", errText.trim());
+          }
+          EOF

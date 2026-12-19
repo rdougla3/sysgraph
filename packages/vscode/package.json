@@ -1,0 +1,207 @@
+{
+  "name": "sysgraph-vscode",
+  "displayName": "SysGraph — Architecture & System Graph",
+  "description": "Local-first WebGL2 visual system & codebase graph companion with 3-way MCP agent integration and live architectural Git diffs.",
+  "version": "0.1.0",
+  "publisher": "SysGraph",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rdougla3/sysgraph.git",
+    "directory": "packages/vscode"
+  },
+  "homepage": "https://github.com/rdougla3/sysgraph#readme",
+  "bugs": {
+    "url": "https://github.com/rdougla3/sysgraph/issues"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Visualization",
+    "AI",
+    "Other"
+  ],
+  "keywords": [
+    "architecture",
+    "graph",
+    "codebase-visualization",
+    "mcp",
+    "webgl",
+    "monorepo",
+    "cloudflare",
+    "docker"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.cjs",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sysgraph-sidebar",
+          "title": "SysGraph",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "sysgraph-sidebar": [
+        {
+          "id": "sysgraph.projectsView",
+          "name": "Projects"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "sysgraph.projectsView",
+        "contents": "Visualize any project's software architecture, services, databases, and live Git diffs as an interactive GPU graph.\n[Select Project for SysGraph](command:sysgraph.selectProject)\nTip: Right-click any project folder in the Explorer and choose **Open in SysGraph**."
+      }
+    ],
+    "commands": [
+      {
+        "command": "sysgraph.openCanvas",
+        "title": "Open Architecture Canvas",
+        "category": "SysGraph",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "sysgraph.selectProject",
+        "title": "Open Project Folder...",
+        "category": "SysGraph",
+        "icon": "$(add)"
+      },
+      {
+        "command": "sysgraph.openProject",
+        "title": "Open Project in SysGraph",
+        "category": "SysGraph"
+      },
+      {
+        "command": "sysgraph.openFolderInSysGraph",
+        "title": "Open in SysGraph",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "sysgraph.removeProject",
+        "title": "Remove from SysGraph Projects",
+        "icon": "$(close)"
+      },
+      {
+        "command": "sysgraph.openInBrowser",
+        "title": "Open Canvas in External Browser",
+        "category": "SysGraph",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "sysgraph.revealActiveFile",
+        "title": "Reveal Active File in Graph",
+        "category": "SysGraph",
+        "icon": "$(compass)"
+      },
+      {
+        "command": "sysgraph.copyMcpConfig",
+        "title": "Configure MCP Server",
+        "category": "SysGraph",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "sysgraph.refreshGraph",
+        "title": "Refresh System Graph",
+        "category": "SysGraph",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "sysgraph.openFolderInSysGraph",
+          "when": "explorerResourceIsFolder",
+          "group": "2_workspace@20"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "sysgraph.openCanvas",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sysgraph.revealActiveFile",
+          "group": "navigation@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "sysgraph.selectProject",
+          "when": "view == sysgraph.projectsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sysgraph.copyMcpConfig",
+          "when": "view == sysgraph.projectsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sysgraph.refreshGraph",
+          "when": "view == sysgraph.projectsView",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "sysgraph.openInBrowser",
+          "when": "view == sysgraph.projectsView && viewItem == sysgraphProject",
+          "group": "inline@1"
+        },
+        {
+          "command": "sysgraph.removeProject",
+          "when": "view == sysgraph.projectsView && viewItem == sysgraphProject",
+          "group": "inline@2"
+        },
+        {
+          "command": "sysgraph.openProject",
+          "when": "view == sysgraph.projectsView && viewItem == sysgraphProject",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sysgraph.openInBrowser",
+          "when": "view == sysgraph.projectsView && viewItem == sysgraphProject",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sysgraph.removeProject",
+          "when": "view == sysgraph.projectsView && viewItem == sysgraphProject",
+          "group": "2_manage@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sysgraph.openProject",
+          "when": "false"
+        },
+        {
+          "command": "sysgraph.openFolderInSysGraph",
+          "when": "false"
+        },
+        {
+          "command": "sysgraph.removeProject",
+          "when": "false"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package:vsix": "vsce package --no-dependencies -o sysgraph-vscode-$npm_package_version.vsix",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@sysgraph/engine": "workspace:*",
+    "@sysgraph/schema": "workspace:*",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.25.4"
+  }
+}

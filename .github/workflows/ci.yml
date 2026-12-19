@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  verify:
+    name: Build, Typecheck, Test & Package VSIX
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm build
+
+      - name: Typecheck all packages
+        run: pnpm typecheck
+
+      - name: Run unit & integration test suites
+        run: pnpm test
+
+      - name: Package VS Code extension (.vsix)
+        run: pnpm --filter sysgraph-vscode package:vsix
+
+      - name: Smoke-test bundled CLI & Tree-sitter WASM runtime
+        run: |
+          SYSGRAPH_WASMS_DIR="$PWD/packages/vscode/dist/wasms" \
+            node packages/vscode/dist/mcp-cli.cjs dump . --tier 1 > /dev/null
+
+      - name: Upload VSIX build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sysgraph-vscode-vsix
+          path: packages/vscode/*.vsix
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,23 @@
+{
+  "name": "sysgraph-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rdougla3/sysgraph.git"
+  },
+  "scripts": {
+    "build": "pnpm --filter @sysgraph/schema build && pnpm --filter @sysgraph/ui build && pnpm --filter @sysgraph/engine build && pnpm --filter sysgraph-vscode build",
+    "package:vsix": "pnpm build && pnpm --filter sysgraph-vscode package:vsix",
+    "test": "pnpm --filter @sysgraph/schema test && pnpm --filter @sysgraph/engine test && pnpm --filter @sysgraph/ui test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.0"
+  }
+}

@@ -1,0 +1,178 @@
+name: Publish to Visual Studio Marketplace
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: Publish even if the version query fails
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-vscode-marketplace
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  publish:
+    name: Build & Publish VS Code Extension
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check extension version against Visual Studio Marketplace
+        id: check
+        env:
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+
+          const pkg = JSON.parse(fs.readFileSync("packages/vscode/package.json", "utf8"));
+          const publisher = pkg.publisher;
+          const name = pkg.name;
+          const version = pkg.version;
+          const extId = `${publisher}.${name}`;
+          const force = process.env.FORCE_PUBLISH === "true";
+
+          async function isAlreadyPublished() {
+            try {
+              const res = await fetch(
+                "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery",
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Accept: "application/json;api-version=7.1-preview.1",
+                  },
+                  body: JSON.stringify({
+                    filters: [{ criteria: [{ filterType: 7, value: extId }] }],
+                    flags: 0x100, // IncludeVersions
+                  }),
+                },
+              );
+              if (!res.ok) return false;
+              const data = await res.json();
+              const versions =
+                data?.results?.[0]?.extensions?.[0]?.versions?.map((v) => v.version) ?? [];
+              return versions.includes(version);
+            } catch (err) {
+              console.warn("Marketplace query failed, proceeding with publish check:", err);
+              return false;
+            }
+          }
+
+          (async () => {
+            const published = !force && (await isAlreadyPublished());
+            const shouldPublish = !published;
+            if (published) {
+              console.log(
+                `${extId}@${version} is already live on Visual Studio Marketplace — skipping publish. Bump "version" in packages/vscode/package.json to release a new version.`,
+              );
+            } else {
+              console.log(`Preparing to publish ${extId}@${version} to Visual Studio Marketplace...`);
+            }
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `should_publish=${shouldPublish}\nversion=${version}\nextension_id=${extId}\n`,
+            );
+          })();
+          EOF
+
+      - name: Install pnpm
+        if: steps.check.outputs.should_publish == 'true'
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node.js
+        if: steps.check.outputs.should_publish == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        if: steps.check.outputs.should_publish == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck, test, and package VSIX
+        if: steps.check.outputs.should_publish == 'true'
+        run: |
+          pnpm build
+          pnpm typecheck
+          pnpm test
+          pnpm --filter sysgraph-vscode package:vsix
+
+      - name: Upload packaged VSIX artifact
+        if: steps.check.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sysgraph-vscode-${{ steps.check.outputs.version }}
+          path: packages/vscode/sysgraph-vscode-${{ steps.check.outputs.version }}.vsix
+          if-no-files-found: error
+
+      - name: Publish VSIX to Visual Studio Marketplace
+        id: marketplace
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VERSION: ${{ steps.check.outputs.version }}
+          EXT_ID: ${{ steps.check.outputs.extension_id }}
+          IS_EXPLICIT_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            {
+              echo "### ⚠️ Visual Studio Marketplace Secret (\`VSCE_PAT\`) Not Configured Yet"
+              echo ""
+              echo "Packaged \`sysgraph-vscode-${VERSION}.vsix\` successfully, but \`secrets.VSCE_PAT\` is not set on this repository."
+              echo ""
+              echo "1. Create an Azure DevOps Personal Access Token with **Marketplace → Manage** scope for publisher **\`SysGraph\`** at https://marketplace.visualstudio.com/manage"
+              echo "2. Add it to GitHub under **Settings → Secrets and variables → Actions → New repository secret** named **\`VSCE_PAT\`**."
+              echo "3. Re-run this workflow via **Actions → Publish to Visual Studio Marketplace → Run workflow**."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$IS_EXPLICIT_RELEASE" = "true" ]; then
+              echo "::error::Missing VSCE_PAT repository secret required to publish ${EXT_ID}@${VERSION} to Visual Studio Marketplace."
+              exit 1
+            fi
+            echo "::warning::Skipping Marketplace upload until secrets.VSCE_PAT is configured."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          pnpm --filter sysgraph-vscode exec vsce publish \
+            --packagePath "sysgraph-vscode-${VERSION}.vsix" \
+            -p "$VSCE_PAT"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release with VSIX asset
+        if: steps.marketplace.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          VSIX="packages/vscode/sysgraph-vscode-${VERSION}.vsix"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$VSIX" --clobber
+          else
+            gh release create "$TAG" "$VSIX" \
+              --title "SysGraph v${VERSION}" \
+              --generate-notes
+          fi
