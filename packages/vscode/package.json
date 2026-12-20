@@ -2,7 +2,7 @@
   "name": "sysgraph-vscode",
   "displayName": "SysGraph — Architecture & System Graph",
   "description": "Local-first WebGL2 visual system & codebase graph companion with 3-way MCP agent integration and live architectural Git diffs.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "SysGraph",
   "license": "MIT",
   "icon": "media/icon.png",
