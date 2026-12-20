@@ -170,7 +170,7 @@ export class SysGraphSidebarProvider
       color: var(--vscode-descriptionForeground);
     }
     .empty-footer {
-      margin-top: auto;
+      margin-top: 6px;
       padding-top: 14px;
       border-top: 1px solid var(--vscode-sideBarSectionHeader-border, rgba(128, 128, 128, 0.18));
       display: flex;
