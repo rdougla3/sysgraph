@@ -485,9 +485,17 @@ export class WebGlSceneAnimator {
         ? cfg.absorbNodeSpringDamping
         : cfg.nodeSpringDamping;
     let anyMoving = false;
+    let anyMutated = false;
     const smoothRate = 1 - Math.exp(-20 * dt);
 
     for (const [id, st] of Array.from(this.nodes.entries())) {
+      const prevX = st.x.value;
+      const prevY = st.y.value;
+      const prevW = st.w.value;
+      const prevH = st.h.value;
+      const prevO = st.opacity.value;
+      const prevS = st.scale.value;
+
       const mx = stepScalarSpring(st.x, cfg.nodeSpringStiffness, activeDamping, dt);
       const my = stepScalarSpring(st.y, cfg.nodeSpringStiffness, activeDamping, dt);
       const mw = stepScalarSpring(st.w, cfg.nodeSpringStiffness, activeDamping, dt);
@@ -495,24 +503,40 @@ export class WebGlSceneAnimator {
       const mo = stepScalarSpring(st.opacity, 340, 32, dt);
       const ms = stepScalarSpring(st.scale, cfg.nodeSpringStiffness, activeDamping, dt);
 
+      if (
+        st.x.value !== prevX ||
+        st.y.value !== prevY ||
+        st.w.value !== prevW ||
+        st.h.value !== prevH ||
+        st.opacity.value !== prevO ||
+        st.scale.value !== prevS
+      ) {
+        anyMutated = true;
+      }
+
       const targetHover = !st.isAbsorbingGhost && this.hoveredNodeId === id ? 1 : 0;
       const targetSelect = !st.isAbsorbingGhost && this.selectedNodeId === id ? 1 : 0;
       if (Math.abs(st.hoverMix - targetHover) > 0.005) {
         st.hoverMix += (targetHover - st.hoverMix) * smoothRate;
         anyMoving = true;
-      } else {
+        anyMutated = true;
+      } else if (st.hoverMix !== targetHover) {
         st.hoverMix = targetHover;
+        anyMutated = true;
       }
       if (Math.abs(st.selectMix - targetSelect) > 0.005) {
         st.selectMix += (targetSelect - st.selectMix) * smoothRate;
         anyMoving = true;
-      } else {
+        anyMutated = true;
+      } else if (st.selectMix !== targetSelect) {
         st.selectMix = targetSelect;
+        anyMutated = true;
       }
 
       const nodeMoving = mx || my || mw || mh || mo || ms;
       if (st.isAbsorbingGhost && (!nodeMoving || st.opacity.value <= 0.04)) {
         this.nodes.delete(id);
+        anyMutated = true;
       } else if (nodeMoving) {
         anyMoving = true;
       }
@@ -576,7 +600,7 @@ export class WebGlSceneAnimator {
       if (!anyMoving) this.activeAnchor = null;
     }
 
-    if (anyMoving || !this.idleSnapshotCache) {
+    if (anyMoving || anyMutated || !this.idleSnapshotCache) {
       this.idleSnapshotCache = this.buildSnapshot();
     }
     this.onFrame(this.idleSnapshotCache, this.viewport);
@@ -657,9 +681,9 @@ export class WebGlSceneAnimator {
       // Determine intrinsic Z-elevation per approved Liquid Glass table:
       // baseline = 0.0 | resting expanded = 1.0 | selected = 2.0 | hovered = 2.1 | tension = 2.5
       let ownZ = st.layout.projected.isExpandedContainer ? 1.0 : 0.0;
-      if (st.selectMix > 0.01) ownZ = Math.max(ownZ, 2.0);
-      if (st.hoverMix > 0.01) ownZ = Math.max(ownZ, 2.1);
-      if (tensionProgress > 0.01) ownZ = 2.5;
+      if (st.selectMix > 0.001) ownZ = Math.max(ownZ, 2.0);
+      if (st.hoverMix > 0.001) ownZ = Math.max(ownZ, 2.1);
+      if (tensionProgress > 0.001) ownZ = 2.5;
 
       // Children inside an elevated container inherit foreground Z so they sit crisp ON TOP of parent glass!
       let effectiveZ = ownZ;

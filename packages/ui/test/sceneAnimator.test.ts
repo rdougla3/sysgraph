@@ -3,7 +3,11 @@ import { SystemGraphSchema } from '@sysgraph/schema';
 import { computeSceneLayout } from '../src/layout/elkLayout.js';
 import { computePresetExpandedIds, computeVisibleSubgraph } from '../src/layout/semanticZoom.js';
 import { WebGlSceneAnimator, type AnimatedSceneSnapshot } from '../src/webgl/sceneAnimator.js';
-import { partitionOpticalPasses } from '../src/webgl/webglRenderer.js';
+import {
+  buildOpticalSceneSchedule,
+  computeNodeGlassVisuals,
+  partitionOpticalPasses,
+} from '../src/webgl/webglRenderer.js';
 
 describe('@sysgraph/ui WebGlSceneAnimator Z-elevation & foreground vs transit edge separation', () => {
   it('assigns agreed Z-hierarchy (0 / 1.0 / 2.0 / 2.1 / >=3.0) and splits foreground vs refracted transit edges', async () => {
@@ -148,6 +152,116 @@ describe('@sysgraph/ui WebGlSceneAnimator Z-elevation & foreground vs transit ed
     expect(passes.pass4ForegroundLayers[0]?.solid.map((n) => n.layout.id)).toEqual([
       'group:b1',
     ]);
+
+    animator.dispose();
+  });
+
+  it('maintains C^0 continuous glass visuals and identical global FBO draw sequence when unhovering an expanded module onto a child card', async () => {
+    const graph = SystemGraphSchema.parse({
+      generatedAt: '2026-12-20T00:00:00.000Z',
+      workspaceRoots: [{ id: 'w', name: 'w', path: '/tmp/w' }],
+      diffMode: 'working',
+      nodes: [
+        { id: 'service:pkg', kind: 'service', tier: 1, label: 'Shared Packages', diffStatus: 'modified' },
+        {
+          id: 'group:static',
+          kind: 'group',
+          tier: 2,
+          parentId: 'service:pkg',
+          label: 'src/static',
+          diffStatus: 'modified',
+        },
+        { id: 'file:schema', kind: 'file', tier: 3, parentId: 'group:static', label: 'schema.ts' },
+        { id: 'file:web', kind: 'file', tier: 3, parentId: 'group:static', label: 'web.ts' },
+        { id: 'file:locale', kind: 'file', tier: 3, parentId: 'group:static', label: 'locale.ts' },
+      ],
+      edges: [
+        { id: 'e-internal', from: 'file:web', to: 'file:locale', kind: 'imports', weight: 2 },
+      ],
+      stats: {
+        totalNodes: 5,
+        totalEdges: 1,
+        diffCounts: { added: 0, modified: 2, removed: 0 },
+      },
+    });
+
+    const projected = computeVisibleSubgraph({
+      graph,
+      expandedIds: computePresetExpandedIds(graph, 3),
+      drillRootId: null,
+      changedOnly: false,
+      blastRadiusRootId: null,
+    });
+    const layout = await computeSceneLayout(projected, {});
+
+    let latestSnapshot: AnimatedSceneSnapshot | null = null;
+    const animator = new WebGlSceneAnimator((snap) => {
+      latestSnapshot = snap;
+    });
+    animator.transitionToLayout({
+      layout,
+      fitTarget: 'ALL',
+      canvasSize: { width: 1200, height: 800 },
+    });
+
+    // Hover expanded module group:static until hoverMix converges to 1
+    animator.setHoveredNode('group:static');
+    for (let i = 0; i < 40; i++) animator.stepFrame(0.016);
+
+    // Move cursor onto child file:schema and trace every frame of group:static's decay 1 -> 0
+    animator.setHoveredNode('file:schema');
+
+    const flattenExecutionOrder = (snap: AnimatedSceneSnapshot): string[] => {
+      const sched = buildOpticalSceneSchedule(snap);
+      const seq: string[] = [];
+      for (const layer of [...sched.restingLayers, ...sched.activeLayers]) {
+        for (const e of layer.edges) seq.push(`edge:${e.id}`);
+        if (layer.solid.length > 0) {
+          seq.push(`solid:${layer.solid.map((n) => n.layout.id).sort().join(',')}`);
+        }
+        if (layer.glass.length > 0) {
+          seq.push(`blur+glass:${layer.glass.map((n) => n.layout.id).join(',')}`);
+        }
+      }
+      for (const e of sched.emphasizedEdges) seq.push(`emph:${e.id}`);
+      return seq;
+    };
+
+    let prevVis = computeNodeGlassVisuals(latestSnapshot!.nodeById.get('group:static')!);
+    let orderJustBeforeZero: string[] | null = null;
+
+    for (let i = 0; i < 60; i++) {
+      animator.stepFrame(0.012);
+      const st = latestSnapshot!.nodeById.get('group:static')!;
+      const curVis = computeNodeGlassVisuals(st);
+
+      // Must NEVER undershoot resting expandedBorderGlow (0.16) or snap sharply across 0.05 / 0.02 / 0.01
+      expect(curVis.glowStrength).toBeGreaterThanOrEqual(0.16 - 1e-6);
+      expect(Math.abs(curVis.glowStrength - prevVis.glowStrength)).toBeLessThan(0.09);
+      expect(Math.abs(curVis.glowRgb[0] - prevVis.glowRgb[0])).toBeLessThan(0.15);
+      expect(Math.abs(curVis.glowRgb[2] - prevVis.glowRgb[2])).toBeLessThan(0.15);
+
+      if (st.hoverMix > 0 && st.hoverMix < 0.02) {
+        orderJustBeforeZero = flattenExecutionOrder(latestSnapshot!);
+      }
+      prevVis = curVis;
+    }
+
+    const finalState = latestSnapshot!.nodeById.get('group:static')!;
+    expect(finalState.hoverMix).toBe(0);
+    const orderAtZero = flattenExecutionOrder(latestSnapshot!);
+
+    // Global FBO blur & draw sequence right before hoverMix=0 and at hoverMix=0 is 100% identical!
+    expect(orderJustBeforeZero).not.toBeNull();
+    expect(orderAtZero).toEqual(orderJustBeforeZero);
+
+    // Internal edge e-internal always renders AFTER group:static's glass and BEFORE depth=2 file cards
+    const glassIdx = orderAtZero.findIndex((s) => s.startsWith('blur+glass:') && s.includes('group:static'));
+    const internalEdgeIdx = orderAtZero.findIndex((s) => s.startsWith('edge:'));
+    const solidFilesIdx = orderAtZero.findIndex((s) => s.startsWith('solid:') && s.includes('file:locale'));
+    expect(glassIdx).toBeGreaterThanOrEqual(0);
+    expect(internalEdgeIdx).toBeGreaterThan(glassIdx);
+    expect(solidFilesIdx).toBeGreaterThan(internalEdgeIdx);
 
     animator.dispose();
   });
