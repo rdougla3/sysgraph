@@ -124,6 +124,23 @@ jobs:
 
           if (autoRes.status === 0) {
             console.log(autoRes.stdout || `Queued auto-merge for PR #${prNumber}.`);
+            // If this ran via pull_request_review after CI already passed, GitHub may finish auto-merging
+            // within 2-4 seconds without a new CI workflow_run; dispatch CD if it merges right away.
+            if (eventName === "pull_request_review" && baseRef === "main") {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000);
+              const checkPr = spawnSync(
+                "gh",
+                ["pr", "view", prNumber, "--repo", repo, "--json", "state", "--jq", ".state"],
+                { encoding: "utf8" },
+              );
+              if ((checkPr.stdout || "").trim() === "MERGED") {
+                spawnSync(
+                  "gh",
+                  ["workflow", "run", "publish-vscode.yml", "--repo", repo, "--ref", "main"],
+                  { stdio: "inherit" },
+                );
+              }
+            }
             process.exit(0);
           }
 
