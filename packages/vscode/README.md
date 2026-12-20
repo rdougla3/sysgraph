@@ -1,6 +1,6 @@
 # SysGraph — Visual Architecture & System Graph
 
-[![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/SysGraph.sysgraph-vscode?label=VS%20Marketplace&color=2563eb)](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode)
+[![Visual Studio Marketplace](https://vsmarketplacebadges.dev/version-short/SysGraph.sysgraph-vscode.svg)](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode)
 [![Open VSX Registry](https://img.shields.io/open-vsx/v/SysGraph/sysgraph-vscode?label=Open%20VSX&color=0ea5e9)](https://open-vsx.org/extension/SysGraph/sysgraph-vscode)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](https://github.com/rdougla3/sysgraph/blob/main/LICENSE)
 
@@ -8,11 +8,9 @@
 
 **No bundled LLMs or API keys.** SysGraph combines fast deterministic parsers (Tree-sitter WASM, Cloudflare Wrangler, Docker Compose, GitHub Actions, Postgres/env) with a **3-way MCP server** so your existing AI agent can read the architecture graph, annotate semantic domains, and spotlight live request walkthroughs directly on the canvas.
 
-## Where to Install
+## Install
 
-* **VS Code:** Search **`SysGraph`** in the Extensions view or install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode) (`ext install SysGraph.sysgraph-vscode`).
-* **Antigravity, Cursor, Windsurf & VSCodium:** Search **`SysGraph`** in the Extensions view or install from the [Open VSX Registry](https://open-vsx.org/extension/SysGraph/sysgraph-vscode).
-* **Manual `.vsix`:** Download the latest `sysgraph-vscode-*.vsix` from [GitHub Releases](https://github.com/rdougla3/sysgraph/releases) and run **`Extensions: Install from VSIX...`**.
+Search **`SysGraph`** in the Extensions view of VS Code, Antigravity, Cursor, Windsurf, or VSCodium, install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode) or [Open VSX Registry](https://open-vsx.org/extension/SysGraph/sysgraph-vscode), or download the latest `.vsix` from [GitHub Releases](https://github.com/rdougla3/sysgraph/releases).
 
 ## Getting Started
 

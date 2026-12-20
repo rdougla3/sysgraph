@@ -127,7 +127,7 @@ jobs:
                   },
                   body: JSON.stringify({
                     filters: [{ criteria: [{ filterType: 7, value: extId }] }],
-                    flags: 0x100, // IncludeVersions
+                    flags: 0x1, // IncludeVersions
                   }),
                 },
               );
@@ -240,9 +240,21 @@ jobs:
             exit 0
           fi
 
-          pnpm --filter sysgraph-vscode exec vsce publish \
+          set +e
+          VSCE_OUT=$(pnpm --filter sysgraph-vscode exec vsce publish \
             --packagePath "sysgraph-vscode-${VERSION}.vsix" \
-            -p "$VSCE_PAT"
+            -p "$VSCE_PAT" 2>&1)
+          VSCE_CODE=$?
+          set -e
+          echo "$VSCE_OUT"
+          if [ "$VSCE_CODE" -ne 0 ]; then
+            if echo "$VSCE_OUT" | grep -qi "already exists"; then
+              echo "Version ${VERSION} already exists on Visual Studio Marketplace — continuing."
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit "$VSCE_CODE"
+          fi
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Publish VSIX to Open VSX Registry (Antigravity, Cursor, Windsurf, VSCodium)
@@ -271,9 +283,22 @@ jobs:
           # Ensure the Open VSX namespace exists (idempotent if already created)
           pnpm --filter sysgraph-vscode exec ovsx create-namespace "$PUBLISHER" -p "$OVSX_PAT" || true
 
-          pnpm --filter sysgraph-vscode exec ovsx publish \
+          set +e
+          OVSX_OUT=$(pnpm --filter sysgraph-vscode exec ovsx publish \
             "sysgraph-vscode-${VERSION}.vsix" \
-            -p "$OVSX_PAT"
+            --skip-duplicate \
+            -p "$OVSX_PAT" 2>&1)
+          OVSX_CODE=$?
+          set -e
+          echo "$OVSX_OUT"
+          if [ "$OVSX_CODE" -ne 0 ]; then
+            if echo "$OVSX_OUT" | grep -qiE "already published|already exists"; then
+              echo "Version ${VERSION} already exists on Open VSX — continuing."
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit "$OVSX_CODE"
+          fi
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Create or update GitHub Release with VSIX asset

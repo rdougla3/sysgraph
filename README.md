@@ -1,6 +1,6 @@
 # SysGraph — Visual Architecture & System Graph
 
-[![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/SysGraph.sysgraph-vscode?label=VS%20Marketplace&color=2563eb)](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode)
+[![Visual Studio Marketplace](https://vsmarketplacebadges.dev/version-short/SysGraph.sysgraph-vscode.svg)](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode)
 [![Open VSX Registry](https://img.shields.io/open-vsx/v/SysGraph/sysgraph-vscode?label=Open%20VSX&color=0ea5e9)](https://open-vsx.org/extension/SysGraph/sysgraph-vscode)
 [![CI](https://github.com/rdougla3/sysgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/rdougla3/sysgraph/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](./LICENSE)
@@ -9,11 +9,9 @@
 
 **No bundled LLMs or API keys.** SysGraph combines fast deterministic parsers (Tree-sitter WASM, Cloudflare Wrangler, Docker Compose, GitHub Actions, Postgres/env) with a **3-way MCP server** so your existing AI agent acts as the semantic intelligence layer.
 
-## Install the Extension
+## Install
 
-* **VS Code (Visual Studio Marketplace):** [SysGraph — Architecture & System Graph](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode) (`SysGraph.sysgraph-vscode`)
-* **Antigravity, Cursor, Windsurf & VSCodium (Open VSX):** [SysGraph on Open VSX Registry](https://open-vsx.org/extension/SysGraph/sysgraph-vscode) (`SysGraph.sysgraph-vscode`)
-* **GitHub Releases (`.vsix`):** [Download latest `.vsix`](https://github.com/rdougla3/sysgraph/releases)
+Search **`SysGraph`** in the Extensions view of VS Code, Antigravity, Cursor, Windsurf, or VSCodium, install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode) or [Open VSX Registry](https://open-vsx.org/extension/SysGraph/sysgraph-vscode), or download the latest `.vsix` from [GitHub Releases](https://github.com/rdougla3/sysgraph/releases).
 
 Once installed:
 1. Right-click any project folder in the Explorer and select **`Open in SysGraph`**, or open the **SysGraph** icon in the left Activity Bar (includes a 1-click **`Clone & Open SysGraph`** demo).
