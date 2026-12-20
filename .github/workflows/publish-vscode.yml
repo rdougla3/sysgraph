@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       force_publish:
-        description: Publish even if the version query fails
+        description: Publish even if the version query reports already published
         type: boolean
         default: false
 
@@ -27,7 +27,7 @@ env:
 
 jobs:
   publish:
-    name: Build & Publish VS Code Extension
+    name: Build & Publish Extension (VS Marketplace + Open VSX)
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -99,7 +99,7 @@ jobs:
           ref: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref || 'main' }}
           fetch-depth: 0
 
-      - name: Check extension version against Visual Studio Marketplace
+      - name: Check extension version on Visual Studio Marketplace & Open VSX
         if: steps.gate.outputs.proceed == 'true'
         id: check
         env:
@@ -115,7 +115,7 @@ jobs:
           const extId = `${publisher}.${name}`;
           const force = process.env.FORCE_PUBLISH === "true";
 
-          async function isAlreadyPublished() {
+          async function isPublishedOnVsMarketplace() {
             try {
               const res = await fetch(
                 "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery",
@@ -137,45 +137,70 @@ jobs:
                 data?.results?.[0]?.extensions?.[0]?.versions?.map((v) => v.version) ?? [];
               return versions.includes(version);
             } catch (err) {
-              console.warn("Marketplace query failed, proceeding with publish check:", err);
+              console.warn("VS Marketplace query failed, proceeding with publish check:", err);
+              return false;
+            }
+          }
+
+          async function isPublishedOnOpenVsx() {
+            try {
+              const res = await fetch(
+                `https://open-vsx.org/api/${encodeURIComponent(publisher)}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`,
+                { headers: { Accept: "application/json" } },
+              );
+              if (!res.ok) return false;
+              const data = await res.json();
+              return Boolean(data && !data.error && data.version === version);
+            } catch (err) {
+              console.warn("Open VSX query failed, proceeding with publish check:", err);
               return false;
             }
           }
 
           (async () => {
-            const published = !force && (await isAlreadyPublished());
-            const shouldPublish = !published;
-            if (published) {
-              console.log(
-                `${extId}@${version} is already live on Visual Studio Marketplace — skipping publish. Bump "version" in packages/vscode/package.json to release a new version.`,
-              );
-            } else {
-              console.log(`Preparing to publish ${extId}@${version} to Visual Studio Marketplace...`);
-            }
+            const [vsceLive, ovsxLive] = force
+              ? [false, false]
+              : await Promise.all([isPublishedOnVsMarketplace(), isPublishedOnOpenVsx()]);
+
+            const publishVsce = !vsceLive;
+            const publishOvsx = !ovsxLive;
+            const shouldBuild = publishVsce || publishOvsx;
+
+            console.log(
+              `${extId}@${version} status -> VS Marketplace: ${vsceLive ? "already live" : "needs publish"} | Open VSX: ${ovsxLive ? "already live" : "needs publish"}`,
+            );
+
             fs.appendFileSync(
               process.env.GITHUB_OUTPUT,
-              `should_publish=${shouldPublish}\nversion=${version}\nextension_id=${extId}\n`,
+              [
+                `should_build=${shouldBuild}`,
+                `publish_vsce=${publishVsce}`,
+                `publish_ovsx=${publishOvsx}`,
+                `publisher=${publisher}`,
+                `version=${version}`,
+                `extension_id=${extId}`,
+              ].join("\n") + "\n",
             );
           })();
           EOF
 
       - name: Install pnpm
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.should_build == 'true'
         uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: "pnpm"
 
       - name: Install dependencies
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.should_build == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Build, typecheck, test, and package VSIX
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.should_build == 'true'
         run: |
           pnpm build
           pnpm typecheck
@@ -183,7 +208,7 @@ jobs:
           pnpm --filter sysgraph-vscode package:vsix
 
       - name: Upload packaged VSIX artifact
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.should_build == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: sysgraph-vscode-${{ steps.check.outputs.version }}
@@ -192,7 +217,7 @@ jobs:
 
       - name: Publish VSIX to Visual Studio Marketplace
         id: marketplace
-        if: steps.check.outputs.should_publish == 'true'
+        if: steps.check.outputs.publish_vsce == 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
           VERSION: ${{ steps.check.outputs.version }}
@@ -203,18 +228,14 @@ jobs:
             {
               echo "### ⚠️ Visual Studio Marketplace Secret (\`VSCE_PAT\`) Not Configured Yet"
               echo ""
-              echo "Packaged \`sysgraph-vscode-${VERSION}.vsix\` successfully, but \`secrets.VSCE_PAT\` is not set on this repository."
-              echo ""
-              echo "1. Create an Azure DevOps Personal Access Token with **Marketplace → Manage** scope for publisher **\`SysGraph\`** at https://marketplace.visualstudio.com/manage"
-              echo "2. Add it to GitHub under **Settings → Secrets and variables → Actions → New repository secret** named **\`VSCE_PAT\`**."
-              echo "3. Re-run this workflow via **Actions → Publish to Visual Studio Marketplace → Run workflow**."
+              echo "Add an Azure DevOps PAT (**Marketplace → Manage**, **All accessible organizations**) as repository secret **\`VSCE_PAT\`**, then re-run this workflow."
             } >> "$GITHUB_STEP_SUMMARY"
 
             if [ "$IS_EXPLICIT_RELEASE" = "true" ]; then
               echo "::error::Missing VSCE_PAT repository secret required to publish ${EXT_ID}@${VERSION} to Visual Studio Marketplace."
               exit 1
             fi
-            echo "::warning::Skipping Marketplace upload until secrets.VSCE_PAT is configured."
+            echo "::warning::Skipping VS Marketplace upload until secrets.VSCE_PAT is configured."
             echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -224,8 +245,39 @@ jobs:
             -p "$VSCE_PAT"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub Release with VSIX asset
-        if: steps.marketplace.outputs.published == 'true'
+      - name: Publish VSIX to Open VSX Registry (Antigravity, Cursor, Windsurf, VSCodium)
+        id: openvsx
+        if: steps.check.outputs.publish_ovsx == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          PUBLISHER: ${{ steps.check.outputs.publisher }}
+          VERSION: ${{ steps.check.outputs.version }}
+          EXT_ID: ${{ steps.check.outputs.extension_id }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            {
+              echo "### ℹ️ Open VSX Secret (\`OVSX_PAT\`) Not Configured Yet"
+              echo ""
+              echo "To make **${EXT_ID}** searchable in **Antigravity, Cursor, Windsurf, and VSCodium**:"
+              echo "1. Sign in with GitHub at https://open-vsx.org and accept the Eclipse Foundation Open VSX Publisher Agreement (under your profile settings)."
+              echo "2. Generate an Access Token at https://open-vsx.org/user-settings/tokens."
+              echo "3. Save it as repository secret **\`OVSX_PAT\`** at https://github.com/${GITHUB_REPOSITORY}/settings/secrets/actions and click **Run workflow** on this workflow (it will skip the already-published VS Marketplace version and publish directly to Open VSX)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Skipping Open VSX publish until secrets.OVSX_PAT is configured."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Ensure the Open VSX namespace exists (idempotent if already created)
+          pnpm --filter sysgraph-vscode exec ovsx create-namespace "$PUBLISHER" -p "$OVSX_PAT" || true
+
+          pnpm --filter sysgraph-vscode exec ovsx publish \
+            "sysgraph-vscode-${VERSION}.vsix" \
+            -p "$OVSX_PAT"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release with VSIX asset
+        if: steps.marketplace.outputs.published == 'true' || steps.openvsx.outputs.published == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.check.outputs.version }}
