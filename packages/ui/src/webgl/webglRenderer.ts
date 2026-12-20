@@ -138,6 +138,211 @@ export interface OpticalPassPartition {
   pass4ForegroundLayers: ForegroundDepthLayer[];
 }
 
+export interface OpticalDepthScheduleLayer {
+  depth: number;
+  edges: AnimatedSceneSnapshot['edges'];
+  solid: AnimatedNodeRenderState[];
+  glass: AnimatedNodeRenderState[];
+}
+
+export interface OpticalSceneSchedule {
+  restingLayers: OpticalDepthScheduleLayer[];
+  activeLayers: OpticalDepthScheduleLayer[];
+  emphasizedEdges: AnimatedSceneSnapshot['edges'];
+}
+
+export interface ComputedNodeGlassVisuals {
+  frost: number;
+  refractScale: number;
+  chroma: number;
+  glowStrength: number;
+  glowRgb: [number, number, number];
+  tint: [number, number, number, number];
+  glassPresence: number;
+}
+
+function findLowestCommonContainer(
+  fromId: string,
+  toId: string,
+  nodeById: ReadonlyMap<string, AnimatedNodeRenderState>,
+): AnimatedNodeRenderState | null {
+  const fromAncestors = new Set<string>();
+  let cur = nodeById.get(fromId);
+  while (cur?.layout.parentId && !fromAncestors.has(cur.layout.parentId)) {
+    fromAncestors.add(cur.layout.parentId);
+    cur = nodeById.get(cur.layout.parentId);
+  }
+  if (fromAncestors.size === 0) return null;
+
+  let curTo = nodeById.get(toId);
+  const seen = new Set<string>();
+  while (curTo?.layout.parentId && !seen.has(curTo.layout.parentId)) {
+    const pid = curTo.layout.parentId;
+    seen.add(pid);
+    if (fromAncestors.has(pid)) {
+      return nodeById.get(pid) ?? null;
+    }
+    curTo = nodeById.get(pid);
+  }
+  return null;
+}
+
+/**
+ * Build a depth-by-depth optical compositing schedule across resting (effectiveZ < 2.0)
+ * and elevated active (effectiveZ >= 2.0) bands:
+ * - Every container's own internal edges (LCA = container at depth d) render at depth d + 1
+ *   ON TOP of that container's glass sheet in both resting and active bands, so internal wires/pills
+ *   never jump layers or get refracted by their own parent container's bezel.
+ * - Nested glass containers (e.g. expanded depth=1 module inside expanded depth=0 service)
+ *   always refresh the backdrop/frost FBO between depth 0 and depth 1 in BOTH bands, eliminating
+ *   any FBO brightness/frost jump when hoverMix reaches 0.
+ */
+export function buildOpticalSceneSchedule(
+  snapshot: AnimatedSceneSnapshot,
+  inFrustum: (n: AnimatedNodeRenderState) => boolean = () => true,
+): OpticalSceneSchedule {
+  const restingMap = new Map<number, OpticalDepthScheduleLayer>();
+  const activeMap = new Map<number, OpticalDepthScheduleLayer>();
+  const emphasizedEdges: AnimatedSceneSnapshot['edges'] = [];
+
+  const getLayer = (
+    map: Map<number, OpticalDepthScheduleLayer>,
+    depth: number,
+  ): OpticalDepthScheduleLayer => {
+    let layer = map.get(depth);
+    if (!layer) {
+      layer = { depth, edges: [], solid: [], glass: [] };
+      map.set(depth, layer);
+    }
+    return layer;
+  };
+
+  for (const n of snapshot.nodes) {
+    if (!inFrustum(n)) continue;
+    const targetMap = n.effectiveZ >= 2.0 ? activeMap : restingMap;
+    const layer = getLayer(targetMap, n.layout.depth);
+    if (n.ownZ >= 1.0) {
+      layer.glass.push(n);
+    } else {
+      layer.solid.push(n);
+    }
+  }
+
+  for (const edge of snapshot.edges) {
+    if (snapshot.emphasizedEdgeIds.has(edge.id)) {
+      emphasizedEdges.push(edge);
+      continue;
+    }
+    const lca = findLowestCommonContainer(edge.from, edge.to, snapshot.nodeById);
+    if (!lca) {
+      getLayer(restingMap, 0).edges.push(edge);
+    } else {
+      const targetMap = lca.effectiveZ >= 2.0 ? activeMap : restingMap;
+      getLayer(targetMap, lca.layout.depth + 1).edges.push(edge);
+    }
+  }
+
+  const sortLayers = (
+    map: Map<number, OpticalDepthScheduleLayer>,
+  ): OpticalDepthScheduleLayer[] => {
+    const list = Array.from(map.values()).sort((a, b) => a.depth - b.depth);
+    for (const l of list) {
+      l.glass.sort((a, b) => a.ownZ - b.ownZ);
+    }
+    return list;
+  };
+
+  return {
+    restingLayers: sortLayers(restingMap),
+    activeLayers: sortLayers(activeMap),
+    emphasizedEdges,
+  };
+}
+
+export function computeNodeGlassVisuals(
+  n: AnimatedNodeRenderState,
+  gs: LiquidGlassSettings = DEFAULT_LIQUID_GLASS_SETTINGS,
+  isDark = true,
+): ComputedNodeGlassVisuals {
+  const theme = isDark ? DARK_THEME : LIGHT_THEME;
+  return computeNodeGlassVisualsWithTheme(n, gs, theme);
+}
+
+function computeNodeGlassVisualsWithTheme(
+  n: AnimatedNodeRenderState,
+  gs: LiquidGlassSettings,
+  theme: ThemeColors,
+): ComputedNodeGlassVisuals {
+  const isExpanded = n.layout.projected.isExpandedContainer;
+  const hoverMix = Math.max(0, Math.min(1, n.hoverMix));
+  const selectMix = Math.max(0, Math.min(1, n.selectMix));
+  const tensionMix = Math.max(0, Math.min(1, n.tensionProgress));
+  const activeMix = Math.max(hoverMix, selectMix);
+  const elevationMix = Math.max(activeMix, tensionMix);
+
+  if (isExpanded) {
+    const frostBase = gs.expandedFrost;
+    const frostSelect = frostBase + (gs.selectedFrost - frostBase) * selectMix;
+    const frostHover = frostBase + (gs.hoverFrost - frostBase) * hoverMix;
+    const frost = Math.max(frostSelect, frostHover);
+
+    const refractScale =
+      gs.expandedRefractionScale + (1.0 - gs.expandedRefractionScale) * elevationMix;
+    const chromaScale =
+      gs.expandedChromaScale + (1.0 - gs.expandedChromaScale) * elevationMix;
+    const chroma = gs.chroma * chromaScale;
+
+    const glowBase = gs.expandedBorderGlow;
+    const glowHover = glowBase + (gs.hoverBorderGlow - glowBase) * hoverMix;
+    const glowSelect = glowBase + (gs.selectedBorderGlow - glowBase) * selectMix;
+    const glowTension = glowBase + (gs.tensionBorderGlow - glowBase) * tensionMix;
+    const glowStrength = Math.max(glowBase, glowHover, glowSelect, glowTension);
+
+    const glowRgb = resolveGlassGlowColor(n, theme, glowBase > 0 ? true : false);
+    return {
+      frost,
+      refractScale,
+      chroma,
+      glowStrength,
+      glowRgb,
+      tint: theme.expandedGlassTint,
+      glassPresence: 1.0,
+    };
+  }
+
+  // Compact leaf card transitioning smoothly between solid resting card (elevationMix=0) and Liquid Glass (elevationMix=1)
+  const frostSelect = gs.selectedFrost * selectMix;
+  const frostHover = gs.hoverFrost * hoverMix;
+  const frostTension = gs.hoverFrost * tensionMix;
+  const frost = Math.max(frostSelect, frostHover, frostTension);
+
+  const refractScale = 0.9 * elevationMix;
+  const chroma = gs.chroma * 0.95 * elevationMix;
+  const glowStrength = Math.max(
+    hoverMix * gs.hoverBorderGlow,
+    selectMix * gs.selectedBorderGlow,
+    tensionMix * gs.tensionBorderGlow,
+  );
+
+  const glowRgb = resolveGlassGlowColor(n, theme, false);
+  const tintRgb = blendRgb(
+    theme.cardSurface,
+    [theme.glassTint[0], theme.glassTint[1], theme.glassTint[2]],
+    elevationMix,
+  );
+  const tintAlpha = 0.98 + (theme.glassTint[3] - 0.98) * elevationMix;
+
+  return {
+    frost,
+    refractScale,
+    chroma,
+    glowStrength,
+    glowRgb,
+    tint: [tintRgb[0], tintRgb[1], tintRgb[2], tintAlpha],
+    glassPresence: elevationMix,
+  };
+}
+
 /**
  * Partition visible nodes into optical Z-layers while preserving parent-before-child hierarchy:
  * - Pass 1: Baseline collapsed top-level cards (ownZ < 1, effectiveZ < 1)
@@ -429,78 +634,23 @@ export class WebGlLiquidGlassRenderer {
       n.worldY + n.height >= minVisY &&
       n.worldY <= maxVisY;
 
-    const {
-      pass1BaselineNodes,
-      pass2RestingGlass,
-      pass2RestingChildren,
-      pass3ActiveGlass,
-      pass4ForegroundLayers,
-    } = partitionOpticalPasses(snapshot.nodes, inFrustum);
-
-    const transitEdges = snapshot.edges.filter((e) => !snapshot.foregroundEdgeIds.has(e.id));
-    const unemphasizedForegroundEdges = snapshot.edges.filter(
-      (e) => snapshot.foregroundEdgeIds.has(e.id) && !snapshot.emphasizedEdgeIds.has(e.id),
-    );
-    const emphasizedForegroundEdges = snapshot.edges.filter(
-      (e) => snapshot.foregroundEdgeIds.has(e.id) && snapshot.emphasizedEdgeIds.has(e.id),
-    );
+    const schedule = buildOpticalSceneSchedule(snapshot, inFrustum);
 
     // =========================================================================
-    // PASS 1: Background Dot Grid + Baseline Nodes + Unrelated Transit Edges -> sceneFBO
+    // Initialize sceneFBO with Background Dot Grid
     // =========================================================================
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
     gl.viewport(0, 0, fbW, fbH);
     this.drawDotGrid(viewport, theme);
-
     this.enableAlphaBlend();
-    this.drawSolidNodesBatch(pass1BaselineNodes, viewport, theme);
-    this.drawEdgesBatch(transitEdges, snapshot, viewport, theme, timeSec, false);
 
-    // =========================================================================
-    // PASS 2: Resting Expanded Containers (Z = 1.0, Low Frost, Calm Chroma) -> sceneFBO
-    // =========================================================================
-    if (pass2RestingGlass.length > 0 || pass2RestingChildren.length > 0) {
-      if (pass2RestingGlass.length > 0) {
-        this.runKawaseFrostPyramid();
-        this.copySceneToBackdrop(fbW, fbH);
-
+    const executeDepthLayer = (layer: OpticalDepthScheduleLayer, isForeground: boolean) => {
+      if (layer.edges.length > 0) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
         gl.viewport(0, 0, fbW, fbH);
         this.enableAlphaBlend();
-        this.drawLiquidGlassBatch(pass2RestingGlass, viewport, theme, fbW, fbH);
+        this.drawEdgesBatch(layer.edges, snapshot, viewport, theme, timeSec, isForeground);
       }
-      if (pass2RestingChildren.length > 0) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
-        gl.viewport(0, 0, fbW, fbH);
-        this.enableAlphaBlend();
-        this.drawSolidNodesBatch(pass2RestingChildren, viewport, theme);
-      }
-    }
-
-    // =========================================================================
-    // PASS 3: Root Selected (2.0), Hovered (2.1) & Tension (2.5) Liquid Glass -> sceneFBO
-    // =========================================================================
-    if (pass3ActiveGlass.length > 0) {
-      this.runKawaseFrostPyramid();
-      this.copySceneToBackdrop(fbW, fbH);
-
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
-      gl.viewport(0, 0, fbW, fbH);
-      this.enableAlphaBlend();
-      this.drawLiquidGlassBatch(pass3ActiveGlass, viewport, theme, fbW, fbH);
-    }
-
-    // =========================================================================
-    // PASS 4: Child Cards (Solid & Nested Active Glass) Inside Active Glass + Foreground Edges
-    // =========================================================================
-    if (unemphasizedForegroundEdges.length > 0) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
-      gl.viewport(0, 0, fbW, fbH);
-      this.enableAlphaBlend();
-      this.drawEdgesBatch(unemphasizedForegroundEdges, snapshot, viewport, theme, timeSec, true);
-    }
-
-    for (const layer of pass4ForegroundLayers) {
       if (layer.solid.length > 0) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
         gl.viewport(0, 0, fbW, fbH);
@@ -516,13 +666,24 @@ export class WebGlLiquidGlassRenderer {
         this.enableAlphaBlend();
         this.drawLiquidGlassBatch(layer.glass, viewport, theme, fbW, fbH);
       }
+    };
+
+    // Band A: Resting hierarchy depth-by-depth (0 -> 1 -> 2 ...)
+    for (const layer of schedule.restingLayers) {
+      executeDepthLayer(layer, false);
     }
 
-    if (emphasizedForegroundEdges.length > 0) {
+    // Band B: Elevated active hierarchy (hovered, selected, tensioned & descendants) depth-by-depth
+    for (const layer of schedule.activeLayers) {
+      executeDepthLayer(layer, false);
+    }
+
+    // Top-most emphasized edges (connected to hovered leaf, selected node/container, or MCP walkthrough)
+    if (schedule.emphasizedEdges.length > 0) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
       gl.viewport(0, 0, fbW, fbH);
       this.enableAlphaBlend();
-      this.drawEdgesBatch(emphasizedForegroundEdges, snapshot, viewport, theme, timeSec, true);
+      this.drawEdgesBatch(schedule.emphasizedEdges, snapshot, viewport, theme, timeSec, true);
     }
 
     // Final composite blit -> Screen
@@ -699,45 +860,14 @@ export class WebGlLiquidGlassRenderer {
     for (const n of nodes) {
       const opacity = n.opacity * (n.isDimmed ? 0.3 : 1.0);
       const isExpanded = n.layout.projected.isExpandedContainer;
-      const activeElevation = Math.max(n.hoverMix, n.selectMix, n.tensionProgress);
+      const vis = computeNodeGlassVisualsWithTheme(n, gs, theme);
 
-      // Smoothly blend optical parameters from resting expanded -> hovered / selected -> tension
-      let frost: number;
-      let refractScale: number;
-      let chroma: number;
-      let glowStrength: number;
-
-      if (isExpanded && activeElevation < 0.02) {
-        frost = gs.expandedFrost;
-        refractScale = gs.expandedRefractionScale;
-        chroma = gs.chroma * gs.expandedChromaScale;
-        glowStrength = gs.expandedBorderGlow;
-      } else {
-        const baseFrost = isExpanded ? gs.expandedFrost : 0.25;
-        const targetFrost =
-          n.selectMix >= n.hoverMix
-            ? gs.selectedFrost
-            : gs.hoverFrost;
-        frost = baseFrost + (targetFrost - baseFrost) * Math.max(n.hoverMix, n.selectMix);
-        refractScale = isExpanded
-          ? gs.expandedRefractionScale + (1.0 - gs.expandedRefractionScale) * activeElevation
-          : 0.9;
-        chroma = gs.chroma * (isExpanded ? 0.2 + 0.8 * activeElevation : 0.95);
-
-        const hoverOrSelectGlow = Math.max(
-          n.hoverMix * gs.hoverBorderGlow,
-          n.selectMix * gs.selectedBorderGlow,
-        );
-        glowStrength = Math.max(
-          hoverOrSelectGlow,
-          n.tensionProgress > 0.01 ? gs.tensionBorderGlow * (0.55 + 0.45 * n.tensionProgress) : 0,
-        );
-      }
-
-      const glowRgb = resolveGlassGlowColor(n, theme);
-      const tint = isExpanded ? theme.expandedGlassTint : theme.glassTint;
-      const radiusPx = Math.min(11 * viewport.zoom, 14);
-      const accentBarPx = Math.max(2.2, 3.2 * Math.min(viewport.zoom, 1.25));
+      const radiusPx = isExpanded
+        ? Math.min(11 * viewport.zoom, 14)
+        : Math.min(10 * viewport.zoom, 12);
+      const accentBarPx = isExpanded
+        ? Math.max(2.2, 3.2 * Math.min(viewport.zoom, 1.25))
+        : Math.max(2.0, 3.0 * Math.min(viewport.zoom, 1.2));
 
       const base = this.glassBuf.ensureCapacity(1);
       const d = this.glassBuf.data;
@@ -746,25 +876,25 @@ export class WebGlLiquidGlassRenderer {
       d[base + 2] = n.width;
       d[base + 3] = n.height;
 
-      d[base + 4] = frost;
-      d[base + 5] = refractScale;
-      d[base + 6] = chroma;
-      d[base + 7] = glowStrength;
+      d[base + 4] = vis.frost;
+      d[base + 5] = vis.refractScale;
+      d[base + 6] = vis.chroma;
+      d[base + 7] = vis.glowStrength;
 
-      d[base + 8] = tint[0];
-      d[base + 9] = tint[1];
-      d[base + 10] = tint[2];
-      d[base + 11] = tint[3];
+      d[base + 8] = vis.tint[0];
+      d[base + 9] = vis.tint[1];
+      d[base + 10] = vis.tint[2];
+      d[base + 11] = vis.tint[3];
 
-      d[base + 12] = glowRgb[0];
-      d[base + 13] = glowRgb[1];
-      d[base + 14] = glowRgb[2];
+      d[base + 12] = vis.glowRgb[0];
+      d[base + 13] = vis.glowRgb[1];
+      d[base + 14] = vis.glowRgb[2];
       d[base + 15] = radiusPx;
 
       d[base + 16] = accentBarPx;
       d[base + 17] = n.tensionProgress;
       d[base + 18] = opacity;
-      d[base + 19] = 0;
+      d[base + 19] = vis.glassPresence;
 
       d[base + 20] = n.layout.accentRgb[0];
       d[base + 21] = n.layout.accentRgb[1];
@@ -845,9 +975,11 @@ export class WebGlLiquidGlassRenderer {
       const nTo = snapshot.nodeById.get(pe.to);
       if (!nFrom || !nTo) continue;
 
-      const x0 = nFrom.worldX + nFrom.width;
+      const tuckFrom = isForeground ? 0 : Math.min(2.5, nFrom.width * 0.1);
+      const tuckTo = isForeground ? 0 : Math.min(2.5, nTo.width * 0.1);
+      const x0 = nFrom.worldX + nFrom.width - tuckFrom;
       const y0 = nFrom.worldY + nFrom.height * 0.5;
-      const x3 = nTo.worldX;
+      const x3 = nTo.worldX + tuckTo;
       const y3 = nTo.worldY + nTo.height * 0.5;
 
       // Frustum cull offscreen Bezier splines
@@ -1423,16 +1555,32 @@ function resolveNodeBorderColor(
 function resolveGlassGlowColor(
   n: AnimatedNodeRenderState,
   theme: ThemeColors,
+  isExpandedContainer: boolean,
 ): [number, number, number] {
-  if (n.tensionMode === 'absorb') return COLOR_MODIFIED;
-  if (n.tensionMode === 'split') return theme.accent;
-  if (n.isHighlighted) return COLOR_HIGHLIGHT;
-  if (n.selectMix > 0.05 || n.hoverMix > 0.05) return theme.accent;
-  const ds = n.layout.projected.node.diffStatus;
-  if (ds === 'added') return blendRgb(theme.border, COLOR_ADDED, 0.52);
-  if (ds === 'modified') return blendRgb(theme.border, COLOR_MODIFIED, 0.52);
-  if (ds === 'removed') return blendRgb(theme.border, COLOR_REMOVED, 0.52);
-  return theme.accent;
+  let baseRgb: [number, number, number];
+  if (n.isHighlighted) {
+    baseRgb = COLOR_HIGHLIGHT;
+  } else if (isExpandedContainer) {
+    const ds = n.layout.projected.node.diffStatus;
+    if (ds === 'added') baseRgb = blendRgb(theme.border, COLOR_ADDED, 0.52);
+    else if (ds === 'modified') baseRgb = blendRgb(theme.border, COLOR_MODIFIED, 0.52);
+    else if (ds === 'removed') baseRgb = blendRgb(theme.border, COLOR_REMOVED, 0.52);
+    else baseRgb = theme.accent;
+  } else {
+    baseRgb = resolveNodeBorderColor(n, theme);
+  }
+
+  const activeMix = Math.max(
+    0,
+    Math.min(1, Math.max(n.hoverMix, n.selectMix)),
+  );
+  let rgb = n.isHighlighted ? COLOR_HIGHLIGHT : blendRgb(baseRgb, theme.accent, activeMix);
+
+  if (n.tensionProgress > 0) {
+    const tensionCol = n.tensionMode === 'absorb' ? COLOR_MODIFIED : theme.accent;
+    rgb = blendRgb(rgb, tensionCol, Math.min(1, n.tensionProgress * 1.35));
+  }
+  return rgb;
 }
 
 function createColorFbo(gl: WebGL2RenderingContext, width: number, height: number): FboTarget {

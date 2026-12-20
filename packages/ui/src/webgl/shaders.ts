@@ -253,7 +253,7 @@ in vec2 v_halfSizePx;
 in vec4 v_glassParams;  // x=frost, y=refractScale, z=chroma, w=glowStrength
 in vec4 v_tintColor;    // rgb, a
 in vec4 v_glowColor;    // rgb, w=radiusPx
-in vec4 v_extraParams;  // x=accentBarPx, y=tensionProgress, z=opacity
+in vec4 v_extraParams;  // x=accentBarPx, y=tensionProgress, z=opacity, w=glassPresence
 in vec3 v_accentCol;
 
 out vec4 fragColor;
@@ -317,7 +317,11 @@ void main() {
     texture(u_frostTex, uvG).g,
     texture(u_frostTex, uvB).b
   );
-  vec3 glassRGB = mix(sharpRGB, frostRGB, clamp(v_glassParams.x, 0.0, 1.0));
+  // Blend smoothly toward dispersive frost inside the curved outer meniscus bevel so high-chroma
+  // refraction never projects sharp 1px RGB copies of background ports onto the container rim,
+  // while keeping the flat interior plateau at v_glassParams.x for effortless line tracking.
+  float frostMix = clamp(v_glassParams.x + meniscus * (0.34 + chroma * 0.85), 0.0, 0.96);
+  vec3 glassRGB = mix(sharpRGB, frostRGB, frostMix);
 
   // 3. Subtle Surface Tint + Top Kind Accent Bar
   glassRGB = mix(glassRGB, v_tintColor.rgb, v_tintColor.a);
@@ -328,17 +332,19 @@ void main() {
   }
 
   // 4. Directional Fresnel Specular Grazing Highlight + Liquid Border Glow
+  float glassPresence = clamp(v_extraParams.w, 0.0, 1.0);
   float lightDir = clamp(dot(normalCss, normalize(vec2(-0.55, -0.83))) * 0.5 + 0.5, 0.0, 1.0);
-  float fresnel = pow(1.0 - rimT, 3.4) * (0.32 + 0.68 * lightDir);
+  float fresnel = pow(1.0 - rimT, 3.4) * (0.32 + 0.68 * lightDir) * glassPresence;
   glassRGB += vec3(1.0) * fresnel * (0.11 + 0.16 * glowStrength);
 
   // Chromatic rim glint right on the curved glass bevel
   vec3 prismTint = mix(vec3(0.45, 0.82, 1.0), vec3(0.95, 0.62, 1.0), 1.0 - lightDir);
-  glassRGB += prismTint * pow(1.0 - rimT, 4.5) * chroma * (0.18 + 0.25 * glowStrength);
+  glassRGB += prismTint * pow(1.0 - rimT, 4.5) * chroma * (0.18 + 0.25 * glowStrength) * glassPresence;
 
   float borderLine = 1.0 - smoothstep(0.0, 1.5, inwardPx);
-  glassRGB = mix(glassRGB, v_glowColor.rgb, clamp(borderLine * (0.34 + 0.66 * glowStrength), 0.0, 1.0));
-  glassRGB += v_glowColor.rgb * pow(1.0 - rimT, 5.2) * 0.32 * glowStrength;
+  float borderMix = mix(1.0, 0.34 + 0.66 * glowStrength, glassPresence);
+  glassRGB = mix(glassRGB, v_glowColor.rgb, clamp(borderLine * borderMix, 0.0, 1.0));
+  glassRGB += v_glowColor.rgb * pow(1.0 - rimT, 5.2) * 0.32 * glowStrength * glassPresence;
 
   // 5. Pre-Split / Pre-Absorb Surface-Tension Progress Indicator along bottom rim
   float tensionP = v_extraParams.y;
@@ -373,6 +379,7 @@ uniform vec3 u_viewport;
 out float v_sidePx;
 out float v_halfWidthPx;
 out float v_arcPx;
+out float v_totalArcPx;
 out float v_dashMode;
 out vec4 v_color;
 
@@ -409,9 +416,11 @@ void main() {
   );
   gl_Position = vec4(ndc, 0.0, 1.0);
 
+  float chordPx = length(p3 - p0);
   v_sidePx = side * ext;
   v_halfWidthPx = halfW;
-  v_arcPx = t * length(p3 - p0);
+  v_arcPx = t * chordPx;
+  v_totalArcPx = chordPx;
   v_dashMode = a_style.y;
   v_color = a_color;
 }
@@ -425,6 +434,7 @@ uniform float u_timeSec;
 in float v_sidePx;
 in float v_halfWidthPx;
 in float v_arcPx;
+in float v_totalArcPx;
 in float v_dashMode;
 in vec4 v_color;
 
@@ -433,6 +443,9 @@ out vec4 fragColor;
 void main() {
   float aa = 1.0 - smoothstep(v_halfWidthPx - 0.65, v_halfWidthPx + 0.85, abs(v_sidePx));
   if (aa <= 0.002) discard;
+
+  float endDistPx = min(v_arcPx, max(v_totalArcPx - v_arcPx, 0.0));
+  float capAA = smoothstep(0.0, min(4.5, max(v_totalArcPx * 0.25, 0.5)), endDistPx);
 
   float dashAlpha = 1.0;
   if (v_dashMode > 1.5) {
@@ -445,7 +458,7 @@ void main() {
     dashAlpha = step(0.38, phase);
   }
 
-  float finalA = v_color.a * aa * dashAlpha;
+  float finalA = v_color.a * aa * capAA * dashAlpha;
   if (finalA <= 0.002) discard;
   fragColor = vec4(v_color.rgb, finalA);
 }
