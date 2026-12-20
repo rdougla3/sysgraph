@@ -293,7 +293,7 @@ importers:
         specifier: ^1.95.0
         version: 1.150.0
       '@vscode/vsce':
-        specifier: ^4.1.1
+        specifier: 4.1.1
         version: 4.1.1
       esbuild:
         specifier: ^0.25.4

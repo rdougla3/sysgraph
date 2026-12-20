@@ -1,4 +1,8 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { CanvasPanelManager } from './canvasPanel.js';
 import { DaemonManager } from './daemonManager.js';
@@ -10,10 +14,10 @@ import {
   ProjectStore,
   promptUserForProjectFolder,
 } from './projectStore.js';
-import {
-  SysGraphProjectItem,
-  SysGraphSidebarProvider,
-} from './sidebarProvider.js';
+import { SysGraphSidebarProvider } from './sidebarProvider.js';
+
+const execFileAsync = promisify(execFile);
+const SYSGRAPH_REPO_URL = 'https://github.com/rdougla3/sysgraph.git';
 
 export function activate(context: vscode.ExtensionContext): void {
   const projectStore = new ProjectStore(context.globalState);
@@ -21,10 +25,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const canvasManager = new CanvasPanelManager(daemonManager, projectStore);
   const sidebarProvider = new SysGraphSidebarProvider(projectStore, daemonManager);
 
-  const treeView = vscode.window.createTreeView('sysgraph.projectsView', {
-    treeDataProvider: sidebarProvider,
-    showCollapseAll: false,
-  });
+  const sidebarRegistration = vscode.window.registerWebviewViewProvider(
+    SysGraphSidebarProvider.viewType,
+    sidebarProvider,
+  );
 
   // Register zero-config VS Code LM MCP provider where supported by the host IDE
   tryRegisterNativeVsCodeMcpProvider(context, daemonManager);
@@ -56,7 +60,7 @@ export function activate(context: vscode.ExtensionContext): void {
     daemonManager,
     canvasManager,
     sidebarProvider,
-    treeView,
+    sidebarRegistration,
     statusBarItem,
     daemonManager.onDidChangeActiveProject(updateStatusBarText),
 
@@ -73,7 +77,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    // 2. Select / Add Project Folder (Sidebar Welcome Button & Sidebar '+' Header Button)
+    // 2. Select / Add Project Folder (Sidebar Primary Button & Sidebar '+' Header Button)
     vscode.commands.registerCommand('sysgraph.selectProject', async () => {
       try {
         const picked = await promptUserForProjectFolder(projectStore);
@@ -86,17 +90,28 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    // 3. Open Specific Project (Clicking a Saved Project Row in the Left Sidebar)
+    // 3. Clone & Open SysGraph Itself (Secondary Gray Footer Button in Empty Sidebar)
+    vscode.commands.registerCommand('sysgraph.cloneAndOpenSelf', async () => {
+      try {
+        const clonedDir = await cloneOrLocateSysGraphDemo();
+        if (!clonedDir) return;
+        await canvasManager.openProject(clonedDir);
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `SysGraph clone failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+
+    // 4. Open Specific Project (Clicking a Saved Project Row in the Left Sidebar)
     vscode.commands.registerCommand(
       'sysgraph.openProject',
-      async (arg?: string | SysGraphProjectItem) => {
+      async (arg?: string) => {
         try {
           const targetPath =
-            typeof arg === 'string'
+            typeof arg === 'string' && arg
               ? arg
-              : arg instanceof SysGraphProjectItem
-                ? arg.project.path
-                : await promptUserForProjectFolder(projectStore);
+              : await promptUserForProjectFolder(projectStore);
           if (!targetPath) return;
           await canvasManager.openProject(targetPath);
         } catch (err) {
@@ -107,7 +122,7 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     ),
 
-    // 4. Explorer Right-Click Folder -> "Open in SysGraph"
+    // 5. Explorer Right-Click Folder -> "Open in SysGraph"
     vscode.commands.registerCommand(
       'sysgraph.openFolderInSysGraph',
       async (resourceUri?: vscode.Uri) => {
@@ -123,33 +138,23 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     ),
 
-    // 5. Remove Saved Project from Sidebar List
+    // 6. Remove Saved Project from Sidebar List
     vscode.commands.registerCommand(
       'sysgraph.removeProject',
-      async (arg?: SysGraphProjectItem | string) => {
-        const targetPath =
-          typeof arg === 'string'
-            ? arg
-            : arg instanceof SysGraphProjectItem
-              ? arg.project.path
-              : null;
-        if (!targetPath) return;
+      async (targetPath?: string) => {
+        if (typeof targetPath !== 'string' || !targetPath) return;
         await projectStore.removeProject(targetPath);
         await daemonManager.stopProjectDaemon(targetPath);
       },
     ),
 
-    // 6. Open Canvas in External Browser (works from Command Palette or inline Sidebar button)
+    // 7. Open Canvas in External Browser
     vscode.commands.registerCommand(
       'sysgraph.openInBrowser',
-      async (arg?: SysGraphProjectItem | string) => {
+      async (arg?: string) => {
         try {
           const targetPath =
-            typeof arg === 'string'
-              ? arg
-              : arg instanceof SysGraphProjectItem
-                ? arg.project.path
-                : await resolveOrPromptProject();
+            typeof arg === 'string' && arg ? arg : await resolveOrPromptProject();
           if (!targetPath) return;
           await projectStore.recordOpenedProject(targetPath);
           const info = await daemonManager.ensureProjectStarted(targetPath);
@@ -162,7 +167,7 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     ),
 
-    // 7. Reveal Active Editor File in SysGraph Canvas
+    // 8. Reveal Active Editor File in SysGraph Canvas
     vscode.commands.registerCommand('sysgraph.revealActiveFile', async () => {
       const activeEditor = vscode.window.activeTextEditor;
       if (!activeEditor) {
@@ -177,17 +182,66 @@ export function activate(context: vscode.ExtensionContext): void {
       await canvasManager.revealFileInProject(projectPath, filePath);
     }),
 
-    // 8. Refresh Active Graph
+    // 9. Refresh Active Graph
     vscode.commands.registerCommand('sysgraph.refreshGraph', async () => {
       await daemonManager.refreshActiveProject();
       vscode.window.setStatusBarMessage('$(check) SysGraph refreshed', 2500);
     }),
 
-    // 9. Configure / Copy 3-Way MCP Server
+    // 10. Configure / Copy 3-Way MCP Server
     vscode.commands.registerCommand('sysgraph.copyMcpConfig', async () => {
       await runConfigureMcpInteractive(context.extensionPath, daemonManager);
     }),
   );
+}
+
+async function cloneOrLocateSysGraphDemo(): Promise<string | null> {
+  const gitDirCandidate = path.join(os.homedir(), 'Git');
+  const defaultParent = fs.existsSync(gitDirCandidate) ? gitDirCandidate : os.homedir();
+
+  const picked = await vscode.window.showOpenDialog({
+    title: 'Choose Parent Folder to Clone SysGraph Into',
+    openLabel: 'Clone SysGraph Here',
+    canSelectFiles: false,
+    canSelectFolders: true,
+    canSelectMany: false,
+    defaultUri: vscode.Uri.file(defaultParent),
+  });
+  const parentDir = picked?.[0]?.fsPath;
+  if (!parentDir) return null;
+
+  let targetDir = path.join(parentDir, 'sysgraph');
+  if (fs.existsSync(targetDir)) {
+    // Reuse existing SysGraph checkout immediately if already present
+    const pkgJsonPath = path.join(targetDir, 'package.json');
+    if (fs.existsSync(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { name?: string };
+        if (pkg.name === 'sysgraph-monorepo') {
+          return targetDir;
+        }
+      } catch {
+        // Fall through to non-colliding folder name
+      }
+    }
+    if (fs.readdirSync(targetDir).length > 0) {
+      targetDir = path.join(parentDir, 'sysgraph-demo');
+    }
+  }
+
+  if (!fs.existsSync(targetDir) || fs.readdirSync(targetDir).length === 0) {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `SysGraph: Cloning rdougla3/sysgraph into ${targetDir}...`,
+      },
+      async () => {
+        await execFileAsync('git', ['clone', '--depth', '1', SYSGRAPH_REPO_URL, targetDir]);
+      },
+    );
+  }
+
+  return targetDir;
 }
 
 export function deactivate(): void {
