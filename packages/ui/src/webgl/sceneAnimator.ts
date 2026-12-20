@@ -173,6 +173,7 @@ export class WebGlSceneAnimator {
         width: box.width,
         height: box.height,
         depth: box.depth,
+        tier: box.tier,
         parentId: box.parentId,
       });
     }
@@ -247,7 +248,10 @@ export class WebGlSceneAnimator {
 
     const nextMap = new Map<string, SceneNodeLayout>(nextNodes.map((n) => [n.id, n]));
     const splitOld = anchor?.type === 'split' ? this.nodes.get(anchor.containerId) : undefined;
-    const absorbNew = anchor?.type === 'absorb' ? nextMap.get(anchor.containerId) : undefined;
+    const absorbingParentIds =
+      anchor?.type === 'absorb'
+        ? new Set(anchor.containerIds ?? [anchor.containerId])
+        : null;
     let prevLiveCount = 0;
     for (const prev of this.nodes.values()) {
       if (!prev.isAbsorbingGhost) prevLiveCount++;
@@ -325,11 +329,13 @@ export class WebGlSceneAnimator {
       }
     }
 
-    // Keep absorbing child cells alive briefly so they shrink inward into the parent center
-    if (anchor?.type === 'absorb' && absorbNew) {
+    // Keep absorbing child cells alive briefly so they shrink inward into their collapsing parent center(s)
+    if (absorbingParentIds) {
       for (const [id, prev] of this.nodes.entries()) {
         if (nextMap.has(id)) continue;
-        if (prev.layout.parentId === anchor.containerId) {
+        const pid = prev.layout.parentId;
+        if (pid && absorbingParentIds.has(pid) && nextMap.has(pid)) {
+          const absorbNew = nextMap.get(pid)!;
           const pullX = (absorbNew.width - prev.w.value) * 0.5;
           const pullY = (absorbNew.height - prev.h.value) * 0.5;
           updated.set(id, {
@@ -367,6 +373,46 @@ export class WebGlSceneAnimator {
           },
         };
       } else {
+        this.activeFitCamera = null;
+      }
+    } else if (
+      anchor &&
+      anchor.type === 'absorb' &&
+      anchor.containerIds &&
+      anchor.containerIds.length > 1
+    ) {
+      const nextRects = computeWorldRects(nextNodes);
+      let minX = Infinity;
+      let maxX = -Infinity;
+      for (const id of anchor.containerIds) {
+        const r = nextRects.get(id);
+        if (!r) continue;
+        if (r.worldX < minX) minX = r.worldX;
+        if (r.worldX + r.width > maxX) maxX = r.worldX + r.width;
+      }
+      if (Number.isFinite(minX)) {
+        const newGroupWidth = Math.max(1, maxX - minX);
+        const liveGroupBox = this.computeLiveBoundingBox(anchor.containerIds);
+        const startSpan =
+          anchor.preAbsorbScreenSpan ??
+          (liveGroupBox?.width ?? newGroupWidth) * this.viewport.zoom;
+        const targetZoom = clamp(
+          (startSpan * 0.92) / Math.max(newGroupWidth, 240),
+          FOCAL_PHYSICS_CONFIG.minZoom,
+          FOCAL_PHYSICS_CONFIG.absorbMaxPostZoom,
+        );
+        const targetSpan = newGroupWidth * targetZoom;
+        this.activeFitCamera = null;
+        this.activeAnchor = {
+          anchor,
+          screenSpan: {
+            value: Math.max(40, startSpan),
+            velocity: -220,
+            target: Math.max(40, targetSpan),
+          },
+        };
+      } else {
+        this.activeAnchor = null;
         this.activeFitCamera = null;
       }
     } else if (anchor && nextMap.has(anchor.containerId)) {
@@ -500,16 +546,32 @@ export class WebGlSceneAnimator {
       if (spanMoving) anyMoving = true;
 
       const { anchor, screenSpan } = this.activeAnchor;
-      const liveRect = this.computeLiveWorldRect(anchor.containerId);
-      if (liveRect && liveRect.width > 1) {
-        const z = clamp(screenSpan.value / liveRect.width, cfg.minZoom, cfg.maxZoom);
-        const ax = liveRect.worldX + anchor.relU * liveRect.width;
-        const ay = liveRect.worldY + anchor.relV * liveRect.height;
-        this.viewport = {
-          x: anchor.screenX - ax * z,
-          y: anchor.screenY - ay * z,
-          zoom: z,
-        };
+      if (anchor.containerIds && anchor.containerIds.length > 1) {
+        const liveBox = this.computeLiveBoundingBox(anchor.containerIds);
+        if (liveBox && liveBox.width > 1) {
+          const z = clamp(screenSpan.value / liveBox.width, cfg.minZoom, cfg.maxZoom);
+          const minX = liveBox.centerX - liveBox.width * 0.5;
+          const minY = liveBox.centerY - liveBox.height * 0.5;
+          const ax = minX + anchor.relU * liveBox.width;
+          const ay = minY + anchor.relV * liveBox.height;
+          this.viewport = {
+            x: anchor.screenX - ax * z,
+            y: anchor.screenY - ay * z,
+            zoom: z,
+          };
+        }
+      } else {
+        const liveRect = this.computeLiveWorldRect(anchor.containerId);
+        if (liveRect && liveRect.width > 1) {
+          const z = clamp(screenSpan.value / liveRect.width, cfg.minZoom, cfg.maxZoom);
+          const ax = liveRect.worldX + anchor.relU * liveRect.width;
+          const ay = liveRect.worldY + anchor.relV * liveRect.height;
+          this.viewport = {
+            x: anchor.screenX - ax * z,
+            y: anchor.screenY - ay * z,
+            zoom: z,
+          };
+        }
       }
       if (!anyMoving) this.activeAnchor = null;
     }
@@ -568,6 +630,9 @@ export class WebGlSceneAnimator {
   private buildSnapshot(): AnimatedSceneSnapshot {
     const highlightNodeSet = this.highlight ? new Set(this.highlight.nodeIds) : null;
     const highlightEdgeSet = this.highlight ? new Set(this.highlight.edgeIds) : null;
+    const tensionNodeSet = this.tension
+      ? new Set(this.tension.nodeIds ?? [this.tension.nodeId])
+      : null;
     const stepMap = new Map<string, number>();
     this.highlight?.steps.forEach((s, idx) => {
       if (!stepMap.has(s.nodeId)) stepMap.set(s.nodeId, idx + 1);
@@ -585,7 +650,7 @@ export class WebGlSceneAnimator {
         parentState = emitNode(st.layout.parentId, this.nodes.get(st.layout.parentId)!);
       }
 
-      const isTension = this.tension?.nodeId === id;
+      const isTension = Boolean(tensionNodeSet?.has(id));
       const tensionMode = isTension ? this.tension!.mode : 'none';
       const tensionProgress = isTension ? this.tension!.progress : 0;
 
@@ -655,6 +720,7 @@ export class WebGlSceneAnimator {
           id,
           parentId: st.layout.parentId,
           depth: st.layout.depth,
+          tier: st.layout.projected.node.tier,
           effectiveZ,
           isExpanded: st.layout.projected.isExpandedContainer,
           hasChildren: st.layout.projected.directChildCount > 0,

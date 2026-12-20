@@ -18,6 +18,8 @@ export interface FocalPhysicsSettings {
   absorbTensionStartRatio: number;
   /** Fraction of post-split landing zoom where container recombines (~2 scroll ticks of room before shrinking) */
   absorbTriggerRatio: number;
+  /** Scale factor (< 1) applied to combine thresholds when no expanded module is hovered */
+  unfocusedAbsorbScale: number;
   absorbTensionDamping: number;
   absorbTargetScreenWidthPx: number;
   absorbMaxPostZoom: number;
@@ -46,6 +48,7 @@ export const DEFAULT_FOCAL_PHYSICS_CONFIG: FocalPhysicsSettings = {
 
   absorbTensionStartRatio: 0.8,
   absorbTriggerRatio: 0.62,
+  unfocusedAbsorbScale: 0.78,
   absorbTensionDamping: 0.36,
   absorbTargetScreenWidthPx: 195,
   absorbMaxPostZoom: 1.05,
@@ -69,6 +72,7 @@ export const FOCAL_PHYSICS_CONFIG: FocalPhysicsSettings = {
 export interface PositionedBoxInput {
   id: string;
   parentId?: string;
+  tier?: number;
   x?: number;
   y?: number;
   position?: { x: number; y: number };
@@ -84,18 +88,27 @@ export interface WorldRect {
   width: number;
   height: number;
   depth: number;
+  tier?: number;
   parentId?: string;
 }
 
 export interface TensionState {
   nodeId: string;
+  /** Full list of node IDs experiencing tension simultaneously (e.g. unfocused tier-wide recombine) */
+  nodeIds?: ReadonlyArray<string>;
   mode: 'split' | 'absorb';
   progress: number;
+  /** Exact zoom threshold where this tension band started (used for accurate rebound relaxation) */
+  tensionStartZoom?: number;
 }
 
 export interface FocalTransitionAnchor {
   type: 'split' | 'absorb';
   containerId: string;
+  /** Optional multi-container group IDs when recombining an entire tier simultaneously */
+  containerIds?: ReadonlyArray<string>;
+  /** Pre-collapse group bounding-box screen width (px) for smooth multi-module screen-span rebasing */
+  preAbsorbScreenSpan?: number;
   relU: number;
   relV: number;
   screenX: number;
@@ -111,6 +124,7 @@ export type WheelZoomDecision =
   | {
       action: 'split' | 'absorb';
       targetNodeId: string;
+      targetNodeIds?: string[];
       anchor: FocalTransitionAnchor;
       nextViewport: Viewport;
       tension: null;
@@ -168,6 +182,7 @@ export function computeWorldRects(nodes: ReadonlyArray<PositionedBoxInput>): Map
       width,
       height,
       depth,
+      tier: node.tier,
       parentId: node.parentId,
     };
     out.set(node.id, rect);
@@ -218,14 +233,18 @@ export function findSplitTargetAtCursor(
   return bestDirect ?? bestHalo?.rect ?? null;
 }
 
-export function findAbsorbTargetAtCursor(
+export interface ResolvedAbsorbTargets {
+  /** True when the cursor is directly inside a collapsible expanded container; false for unfocused tier-wide recombine */
+  focused: boolean;
+  targets: WorldRect[];
+}
+
+export function resolveAbsorbTargets(
   worldRects: Map<string, WorldRect>,
   expandedIds: ReadonlySet<string>,
   cursorWorldX: number,
   cursorWorldY: number,
-  viewportCenterWorldX: number,
-  viewportCenterWorldY: number,
-): WorldRect | null {
+): ResolvedAbsorbTargets | null {
   // Depth-first: outer containers that still have expanded descendants wait until those inner containers recombine
   const ancestorsOfExpanded = new Set<string>();
   for (const r of worldRects.values()) {
@@ -239,27 +258,72 @@ export function findAbsorbTargetAtCursor(
     }
   }
 
+  const leafExpanded: WorldRect[] = [];
   let bestContaining: WorldRect | null = null;
-  let bestFallback: { rect: WorldRect; score: number } | null = null;
 
   for (const rect of worldRects.values()) {
     if (!expandedIds.has(rect.id) || ancestorsOfExpanded.has(rect.id)) continue;
+    leafExpanded.push(rect);
 
-    const distCursor = distancePointToRect(cursorWorldX, cursorWorldY, rect);
-    if (distCursor === 0) {
+    if (distancePointToRect(cursorWorldX, cursorWorldY, rect) === 0) {
       if (!bestContaining || rect.depth > bestContaining.depth) {
         bestContaining = rect;
-      }
-    } else {
-      const distCenter = distancePointToRect(viewportCenterWorldX, viewportCenterWorldY, rect);
-      const score = Math.min(distCursor, distCenter) - rect.depth * 2500;
-      if (!bestFallback || score < bestFallback.score) {
-        bestFallback = { rect, score };
       }
     }
   }
 
-  return bestContaining ?? bestFallback?.rect ?? null;
+  if (bestContaining) {
+    return { focused: true, targets: [bestContaining] };
+  }
+
+  if (leafExpanded.length === 0) {
+    return null;
+  }
+
+  // No collapsible module is hovered: select ALL expanded containers of the deepest active tier
+  const logicalTierOf = (r: WorldRect): number => Math.max(1, r.tier ?? r.depth + 1);
+  let maxTier = -Infinity;
+  for (const r of leafExpanded) {
+    const t = logicalTierOf(r);
+    if (t > maxTier) maxTier = t;
+  }
+  let maxDepth = -Infinity;
+  for (const r of leafExpanded) {
+    if (logicalTierOf(r) === maxTier && r.depth > maxDepth) {
+      maxDepth = r.depth;
+    }
+  }
+
+  const tierTargets = leafExpanded.filter(
+    (r) => logicalTierOf(r) === maxTier && r.depth === maxDepth,
+  );
+  return tierTargets.length > 0 ? { focused: false, targets: tierTargets } : null;
+}
+
+export function findAbsorbTargetAtCursor(
+  worldRects: Map<string, WorldRect>,
+  expandedIds: ReadonlySet<string>,
+  cursorWorldX: number,
+  cursorWorldY: number,
+  viewportCenterWorldX: number,
+  viewportCenterWorldY: number,
+): WorldRect | null {
+  const resolved = resolveAbsorbTargets(worldRects, expandedIds, cursorWorldX, cursorWorldY);
+  if (!resolved) return null;
+  if (resolved.focused || resolved.targets.length === 1) {
+    return resolved.targets[0]!;
+  }
+
+  let best: { rect: WorldRect; score: number } | null = null;
+  for (const rect of resolved.targets) {
+    const distCursor = distancePointToRect(cursorWorldX, cursorWorldY, rect);
+    const distCenter = distancePointToRect(viewportCenterWorldX, viewportCenterWorldY, rect);
+    const score = Math.min(distCursor, distCenter) - rect.depth * 2500;
+    if (!best || score < best.score) {
+      best = { rect, score };
+    }
+  }
+  return best?.rect ?? resolved.targets[0]!;
 }
 
 export function computePostSplitRestZoom(
@@ -413,23 +477,32 @@ export function evaluateWheelZoomStep(params: {
       return { action: 'zoom', nextViewport, tension: null };
     }
   } else {
-    const vpCenterWorldX = (canvasWidth * 0.5 - viewport.x) / viewport.zoom;
-    const vpCenterWorldY = (canvasHeight * 0.5 - viewport.y) / viewport.zoom;
-    const target = findAbsorbTargetAtCursor(
+    const resolved = resolveAbsorbTargets(
       worldRects,
       expandedIds,
       cursorWorldX,
       cursorWorldY,
-      vpCenterWorldX,
-      vpCenterWorldY,
     );
 
-    if (target) {
-      const { tensionStartZoom, triggerZoom } = computeContainerAbsorbZoomThresholds(
-        target.width,
-        target.height,
-        cfg,
-      );
+    if (resolved && resolved.targets.length > 0) {
+      const { focused, targets } = resolved;
+      const thresholdScale = focused ? 1.0 : cfg.unfocusedAbsorbScale;
+
+      let tensionStartZoom = Infinity;
+      let triggerZoom = Infinity;
+      for (const tRect of targets) {
+        const base = computeContainerAbsorbZoomThresholds(tRect.width, tRect.height, cfg);
+        const tTrigger = Math.max(cfg.minZoom * 1.02, base.triggerZoom * thresholdScale);
+        const tStart = Math.max(tTrigger + 0.015, base.tensionStartZoom * thresholdScale);
+        if (tTrigger < triggerZoom) {
+          triggerZoom = tTrigger;
+        }
+        if (tStart < tensionStartZoom) {
+          tensionStartZoom = tStart;
+        }
+      }
+      tensionStartZoom = Math.max(tensionStartZoom, triggerZoom + 0.015);
+
       const bandSpan = Math.max(0.01, tensionStartZoom - triggerZoom);
       const preProgress = clamp((tensionStartZoom - viewport.zoom) / bandSpan, 0, 1);
       const gain =
@@ -443,38 +516,68 @@ export function evaluateWheelZoomStep(params: {
         cfg.maxZoom,
       );
       const nextViewport = zoomAroundScreenPoint(viewport, cursorScreenX, cursorScreenY, nextZoom);
+      const targetIds = targets.map((r) => r.id);
 
       if (nextZoom <= triggerZoom) {
-        const cursorInside = distancePointToRect(cursorWorldX, cursorWorldY, target) === 0;
-        const anchorScreenX = cursorInside
-          ? cursorScreenX
-          : clamp(
-              (target.worldX + target.width * 0.5) * viewport.zoom + viewport.x,
-              canvasWidth * 0.15,
-              canvasWidth * 0.85,
-            );
-        const anchorScreenY = cursorInside
-          ? cursorScreenY
-          : clamp(
-              (target.worldY + target.height * 0.5) * viewport.zoom + viewport.y,
-              canvasHeight * 0.15,
-              canvasHeight * 0.85,
-            );
-        const relU = cursorInside
-          ? clamp((cursorWorldX - target.worldX) / target.width, 0.2, 0.8)
-          : 0.5;
-        const relV = cursorInside
-          ? clamp((cursorWorldY - target.worldY) / target.height, 0.2, 0.8)
-          : 0.5;
+        if (focused) {
+          const target = targets[0]!;
+          const relU = clamp((cursorWorldX - target.worldX) / target.width, 0.2, 0.8);
+          const relV = clamp((cursorWorldY - target.worldY) / target.height, 0.2, 0.8);
+          return {
+            action: 'absorb',
+            targetNodeId: target.id,
+            targetNodeIds: [target.id],
+            anchor: {
+              type: 'absorb',
+              containerId: target.id,
+              containerIds: [target.id],
+              relU,
+              relV,
+              screenX: cursorScreenX,
+              screenY: cursorScreenY,
+            },
+            nextViewport,
+            tension: null,
+          };
+        }
+
+        // Unfocused tier-wide recombine: compute group bounding box across all collapsing modules of this tier
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const r of targets) {
+          if (r.worldX < minX) minX = r.worldX;
+          if (r.worldY < minY) minY = r.worldY;
+          if (r.worldX + r.width > maxX) maxX = r.worldX + r.width;
+          if (r.worldY + r.height > maxY) maxY = r.worldY + r.height;
+        }
+        const groupWidth = Math.max(1, maxX - minX);
+        const groupCenterX = (minX + maxX) * 0.5;
+        const groupCenterY = (minY + maxY) * 0.5;
+
+        const anchorScreenX = clamp(
+          groupCenterX * viewport.zoom + viewport.x,
+          canvasWidth * 0.15,
+          canvasWidth * 0.85,
+        );
+        const anchorScreenY = clamp(
+          groupCenterY * viewport.zoom + viewport.y,
+          canvasHeight * 0.15,
+          canvasHeight * 0.85,
+        );
 
         return {
           action: 'absorb',
-          targetNodeId: target.id,
+          targetNodeId: targets[0]!.id,
+          targetNodeIds: targetIds,
           anchor: {
             type: 'absorb',
-            containerId: target.id,
-            relU,
-            relV,
+            containerId: targets[0]!.id,
+            containerIds: targetIds,
+            preAbsorbScreenSpan: Math.max(40, groupWidth * viewport.zoom),
+            relU: 0.5,
+            relV: 0.5,
             screenX: anchorScreenX,
             screenY: anchorScreenY,
           },
@@ -488,7 +591,13 @@ export function evaluateWheelZoomStep(params: {
         return {
           action: 'zoom',
           nextViewport,
-          tension: { nodeId: target.id, mode: 'absorb', progress },
+          tension: {
+            nodeId: targets[0]!.id,
+            nodeIds: targetIds,
+            mode: 'absorb',
+            progress,
+            tensionStartZoom,
+          },
         };
       }
 

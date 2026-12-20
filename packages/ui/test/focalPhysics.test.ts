@@ -236,4 +236,97 @@ describe('@sysgraph/ui Focal Mitosis surface-tension & depth-first absorption ph
       expect(tick3.action).toBe('absorb');
     }
   });
+
+  it('uses a smaller combine threshold and combines ALL expanded modules of the active tier simultaneously when no module is hovered', () => {
+    const nodes: PositionedBoxInput[] = [
+      { id: 'service:a', tier: 1, x: 0, y: 0, width: 2200, height: 820 },
+      { id: 'service:b', tier: 1, x: 2400, y: 0, width: 920, height: 520 },
+      {
+        id: 'group:ui',
+        parentId: 'service:a',
+        tier: 2,
+        x: 60,
+        y: 80,
+        width: 920,
+        height: 600,
+      },
+      {
+        id: 'group:engine',
+        parentId: 'service:a',
+        tier: 2,
+        x: 1100,
+        y: 80,
+        width: 920,
+        height: 600,
+      },
+    ];
+    const worldRects = computeWorldRects(nodes);
+    const expandedIds = new Set<string>(['service:a', 'service:b', 'group:ui', 'group:engine']);
+    const childrenCounts = new Map<string, number>([
+      ['service:a', 2],
+      ['service:b', 4],
+      ['group:ui', 12],
+      ['group:engine', 14],
+    ]);
+
+    // At zoom = 0.48 (just above focused triggerZoom ~0.458), hovering inside group:ui triggers focused single-module combine on a +110 scroll-out:
+    const focusedVp = { x: 600 - 400 * 0.48, y: 400 - 300 * 0.48, zoom: 0.48 };
+    const focusedDecision = evaluateWheelZoomStep({
+      viewport: focusedVp,
+      canvasWidth: 1200,
+      canvasHeight: 800,
+      cursorScreenX: 600,
+      cursorScreenY: 400,
+      rawDeltaY: 110,
+      isTrackpadPinch: false,
+      worldRects,
+      childrenCountByNode: childrenCounts,
+      expandedIds,
+    });
+    expect(focusedDecision.action).toBe('absorb');
+    if (focusedDecision.action === 'absorb') {
+      expect(focusedDecision.targetNodeIds).toEqual(['group:ui']);
+    }
+
+    // At the EXACT SAME zoom = 0.48, when cursor is on empty space (world (-500, -500), hovering NO module),
+    // the smaller unfocused threshold (~0.357) does NOT collapse yet — it enters multi-module absorb tension!
+    const unfocusedVp = { x: 100 - -500 * 0.48, y: 100 - -500 * 0.48, zoom: 0.48 };
+    const unfocusedAtFocusedZoom = evaluateWheelZoomStep({
+      viewport: unfocusedVp,
+      canvasWidth: 1200,
+      canvasHeight: 800,
+      cursorScreenX: 100,
+      cursorScreenY: 100,
+      rawDeltaY: 110,
+      isTrackpadPinch: false,
+      worldRects,
+      childrenCountByNode: childrenCounts,
+      expandedIds,
+    });
+    expect(unfocusedAtFocusedZoom.action).toBe('zoom');
+    if (unfocusedAtFocusedZoom.action === 'zoom') {
+      expect(unfocusedAtFocusedZoom.tension?.mode).toBe('absorb');
+      // Both Tier 2 modules glow in tension together (and shallower Tier 1 service:b is untouched!)
+      expect(unfocusedAtFocusedZoom.tension?.nodeIds).toEqual(['group:ui', 'group:engine']);
+    }
+
+    // Scrolling out one more tick past the smaller unfocused threshold combines BOTH Tier 2 modules simultaneously!
+    const unfocusedCombineStep = evaluateWheelZoomStep({
+      viewport: unfocusedAtFocusedZoom.nextViewport,
+      canvasWidth: 1200,
+      canvasHeight: 800,
+      cursorScreenX: 100,
+      cursorScreenY: 100,
+      rawDeltaY: 135,
+      isTrackpadPinch: false,
+      worldRects,
+      childrenCountByNode: childrenCounts,
+      expandedIds,
+    });
+    expect(unfocusedCombineStep.action).toBe('absorb');
+    if (unfocusedCombineStep.action === 'absorb') {
+      expect(unfocusedCombineStep.targetNodeIds).toEqual(['group:ui', 'group:engine']);
+      expect(unfocusedCombineStep.anchor.containerIds).toEqual(['group:ui', 'group:engine']);
+    }
+  });
 });

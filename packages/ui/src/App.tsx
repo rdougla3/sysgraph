@@ -334,13 +334,20 @@ export function App() {
   }, []);
 
   const handleFocalSplitOrAbsorb = useCallback(
-    (action: 'split' | 'absorb', nodeId: string, anchor: FocalTransitionAnchor) => {
+    (
+      action: 'split' | 'absorb',
+      nodeIds: string | ReadonlyArray<string>,
+      anchor: FocalTransitionAnchor,
+    ) => {
+      const ids = typeof nodeIds === 'string' ? [nodeIds] : nodeIds;
       pendingFitTargetId.current = null;
       pendingFocalAnchorRef.current = anchor;
       setExpandedIds((prev) => {
         const next = new Set(prev);
-        if (action === 'split') next.add(nodeId);
-        else next.delete(nodeId);
+        for (const id of ids) {
+          if (action === 'split') next.add(id);
+          else next.delete(id);
+        }
         return next;
       });
     },

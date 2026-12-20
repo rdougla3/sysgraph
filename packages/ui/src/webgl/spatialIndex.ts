@@ -2,6 +2,7 @@ export interface IndexedNodeBox {
   id: string;
   parentId?: string;
   depth: number;
+  tier?: number;
   /** Effective Z-elevation plane (incorporating ancestor lift so child cards stay clickable above parent glass) */
   effectiveZ: number;
   isExpanded: boolean;

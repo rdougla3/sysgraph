@@ -124,6 +124,88 @@ class GrowableFloatBuffer {
   }
 }
 
+export interface ForegroundDepthLayer {
+  depth: number;
+  solid: AnimatedNodeRenderState[];
+  glass: AnimatedNodeRenderState[];
+}
+
+export interface OpticalPassPartition {
+  pass1BaselineNodes: AnimatedNodeRenderState[];
+  pass2RestingGlass: AnimatedNodeRenderState[];
+  pass2RestingChildren: AnimatedNodeRenderState[];
+  pass3ActiveGlass: AnimatedNodeRenderState[];
+  pass4ForegroundLayers: ForegroundDepthLayer[];
+}
+
+/**
+ * Partition visible nodes into optical Z-layers while preserving parent-before-child hierarchy:
+ * - Pass 1: Baseline collapsed top-level cards (ownZ < 1, effectiveZ < 1)
+ * - Pass 2: Resting expanded containers (1 <= ownZ < 2, effectiveZ < 3) + resting children
+ * - Pass 3: Root active Liquid Glass (ownZ >= 2, effectiveZ < 3 — selected/hovered/tensioned without an active-glass ancestor)
+ * - Pass 4: Foreground descendants inside an active-glass ancestor (effectiveZ >= 3), grouped by ascending depth
+ *           so solid sibling cards and active-glass child cards (e.g. hovered child inside a tensioned container)
+ *           always composite ON TOP of their parent container's glass sheet.
+ */
+export function partitionOpticalPasses(
+  nodes: ReadonlyArray<AnimatedNodeRenderState>,
+  inFrustum: (n: AnimatedNodeRenderState) => boolean = () => true,
+): OpticalPassPartition {
+  const pass1BaselineNodes: AnimatedNodeRenderState[] = [];
+  const pass2RestingGlass: AnimatedNodeRenderState[] = [];
+  const pass2RestingChildren: AnimatedNodeRenderState[] = [];
+  const pass3ActiveGlass: AnimatedNodeRenderState[] = [];
+  const foregroundByDepth = new Map<number, ForegroundDepthLayer>();
+
+  const getForegroundLayer = (depth: number): ForegroundDepthLayer => {
+    let layer = foregroundByDepth.get(depth);
+    if (!layer) {
+      layer = { depth, solid: [], glass: [] };
+      foregroundByDepth.set(depth, layer);
+    }
+    return layer;
+  };
+
+  for (const n of nodes) {
+    if (!inFrustum(n)) continue;
+    if (n.effectiveZ >= 3.0) {
+      const layer = getForegroundLayer(n.layout.depth);
+      if (n.ownZ >= 1.0) {
+        layer.glass.push(n);
+      } else {
+        layer.solid.push(n);
+      }
+    } else if (n.ownZ >= 2.0) {
+      pass3ActiveGlass.push(n);
+    } else if (n.ownZ >= 1.0) {
+      pass2RestingGlass.push(n);
+    } else if (n.effectiveZ >= 1.0) {
+      pass2RestingChildren.push(n);
+    } else {
+      pass1BaselineNodes.push(n);
+    }
+  }
+
+  pass2RestingGlass.sort((a, b) => a.layout.depth - b.layout.depth);
+  pass2RestingChildren.sort((a, b) => a.layout.depth - b.layout.depth);
+  pass3ActiveGlass.sort((a, b) => a.layout.depth - b.layout.depth || a.ownZ - b.ownZ);
+
+  const pass4ForegroundLayers = Array.from(foregroundByDepth.values()).sort(
+    (a, b) => a.depth - b.depth,
+  );
+  for (const layer of pass4ForegroundLayers) {
+    layer.glass.sort((a, b) => a.ownZ - b.ownZ);
+  }
+
+  return {
+    pass1BaselineNodes,
+    pass2RestingGlass,
+    pass2RestingChildren,
+    pass3ActiveGlass,
+    pass4ForegroundLayers,
+  };
+}
+
 export class WebGlLiquidGlassRenderer {
   readonly gl: WebGL2RenderingContext;
   readonly atlas = new SdfGlyphAtlas();
@@ -347,35 +429,21 @@ export class WebGlLiquidGlassRenderer {
       n.worldY + n.height >= minVisY &&
       n.worldY <= maxVisY;
 
-    // Partition visible nodes into our 4 Z-elevation optical passes
-    const pass1BaselineNodes: AnimatedNodeRenderState[] = [];
-    const pass2RestingGlass: AnimatedNodeRenderState[] = [];
-    const pass2RestingChildren: AnimatedNodeRenderState[] = [];
-    const pass3ActiveGlass: AnimatedNodeRenderState[] = [];
-    const pass4ForegroundChildren: AnimatedNodeRenderState[] = [];
-
-    for (const n of snapshot.nodes) {
-      if (!inFrustum(n)) continue;
-      if (n.ownZ >= 2.0) {
-        pass3ActiveGlass.push(n);
-      } else if (n.effectiveZ >= 2.0) {
-        pass4ForegroundChildren.push(n);
-      } else if (n.ownZ >= 1.0) {
-        pass2RestingGlass.push(n);
-      } else if (n.effectiveZ >= 1.0) {
-        pass2RestingChildren.push(n);
-      } else {
-        pass1BaselineNodes.push(n);
-      }
-    }
-
-    pass2RestingGlass.sort((a, b) => a.layout.depth - b.layout.depth);
-    pass2RestingChildren.sort((a, b) => a.layout.depth - b.layout.depth);
-    pass3ActiveGlass.sort((a, b) => a.ownZ - b.ownZ || a.layout.depth - b.layout.depth);
-    pass4ForegroundChildren.sort((a, b) => a.layout.depth - b.layout.depth);
+    const {
+      pass1BaselineNodes,
+      pass2RestingGlass,
+      pass2RestingChildren,
+      pass3ActiveGlass,
+      pass4ForegroundLayers,
+    } = partitionOpticalPasses(snapshot.nodes, inFrustum);
 
     const transitEdges = snapshot.edges.filter((e) => !snapshot.foregroundEdgeIds.has(e.id));
-    const foregroundEdges = snapshot.edges.filter((e) => snapshot.foregroundEdgeIds.has(e.id));
+    const unemphasizedForegroundEdges = snapshot.edges.filter(
+      (e) => snapshot.foregroundEdgeIds.has(e.id) && !snapshot.emphasizedEdgeIds.has(e.id),
+    );
+    const emphasizedForegroundEdges = snapshot.edges.filter(
+      (e) => snapshot.foregroundEdgeIds.has(e.id) && snapshot.emphasizedEdgeIds.has(e.id),
+    );
 
     // =========================================================================
     // PASS 1: Background Dot Grid + Baseline Nodes + Unrelated Transit Edges -> sceneFBO
@@ -410,34 +478,57 @@ export class WebGlLiquidGlassRenderer {
     }
 
     // =========================================================================
-    // PASS 3: Selected (2.0), Hovered (2.1) & Tension (2.5) Liquid Glass -> Screen
+    // PASS 3: Root Selected (2.0), Hovered (2.1) & Tension (2.5) Liquid Glass -> sceneFBO
     // =========================================================================
     if (pass3ActiveGlass.length > 0) {
       this.runKawaseFrostPyramid();
       this.copySceneToBackdrop(fbW, fbH);
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
       gl.viewport(0, 0, fbW, fbH);
-      this.blitTextureToBoundTarget(this.sceneFbo!.tex, fbW, fbH);
-
       this.enableAlphaBlend();
       this.drawLiquidGlassBatch(pass3ActiveGlass, viewport, theme, fbW, fbH);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, fbW, fbH);
-      this.blitTextureToBoundTarget(this.sceneFbo!.tex, fbW, fbH);
-      this.enableAlphaBlend();
     }
 
     // =========================================================================
-    // PASS 4: Unwarped Child Cards Inside Active Glass + Connected Edges -> Screen
+    // PASS 4: Child Cards (Solid & Nested Active Glass) Inside Active Glass + Foreground Edges
     // =========================================================================
-    if (pass4ForegroundChildren.length > 0) {
-      this.drawSolidNodesBatch(pass4ForegroundChildren, viewport, theme);
+    if (unemphasizedForegroundEdges.length > 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
+      gl.viewport(0, 0, fbW, fbH);
+      this.enableAlphaBlend();
+      this.drawEdgesBatch(unemphasizedForegroundEdges, snapshot, viewport, theme, timeSec, true);
     }
-    if (foregroundEdges.length > 0) {
-      this.drawEdgesBatch(foregroundEdges, snapshot, viewport, theme, timeSec, true);
+
+    for (const layer of pass4ForegroundLayers) {
+      if (layer.solid.length > 0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
+        gl.viewport(0, 0, fbW, fbH);
+        this.enableAlphaBlend();
+        this.drawSolidNodesBatch(layer.solid, viewport, theme);
+      }
+      if (layer.glass.length > 0) {
+        this.runKawaseFrostPyramid();
+        this.copySceneToBackdrop(fbW, fbH);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
+        gl.viewport(0, 0, fbW, fbH);
+        this.enableAlphaBlend();
+        this.drawLiquidGlassBatch(layer.glass, viewport, theme, fbW, fbH);
+      }
     }
+
+    if (emphasizedForegroundEdges.length > 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
+      gl.viewport(0, 0, fbW, fbH);
+      this.enableAlphaBlend();
+      this.drawEdgesBatch(emphasizedForegroundEdges, snapshot, viewport, theme, timeSec, true);
+    }
+
+    // Final composite blit -> Screen
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, fbW, fbH);
+    this.blitTextureToBoundTarget(this.sceneFbo!.tex, fbW, fbH);
   }
 
   dispose(): void {

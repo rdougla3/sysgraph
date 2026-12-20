@@ -35,7 +35,7 @@ export interface WebGlCanvasViewProps {
   onOpenContextMenu: (nodeId: string, clientX: number, clientY: number) => void;
   onFocalSplitOrAbsorb: (
     action: 'split' | 'absorb',
-    nodeId: string,
+    nodeIds: string | ReadonlyArray<string>,
     anchor: FocalTransitionAnchor,
   ) => void;
   onSaveTopLevelPosition: (nodeId: string, x: number, y: number) => void;
@@ -493,19 +493,22 @@ export function WebGlCanvasView({
         activeTensionHintRef.current = null;
         animator.setTension(null);
         callbacksRef.current.onTelemetryChange(vp.zoom, null);
-        if (!box) return;
-
         const cfg = FOCAL_PHYSICS_CONFIG;
         let relaxedZoom = vp.zoom;
         if (tension.mode === 'split') {
+          if (!box) return;
           const safe = (cfg.splitTensionStartPx * cfg.tensionRelaxSafetyFactor) / box.width;
           if (vp.zoom > safe) relaxedZoom = safe;
         } else {
-          const { tensionStartZoom } = computeContainerAbsorbZoomThresholds(
-            box.width,
-            box.height,
-            cfg,
-          );
+          let tensionStartZoom = tension.tensionStartZoom;
+          if (tensionStartZoom === undefined) {
+            if (!box) return;
+            tensionStartZoom = computeContainerAbsorbZoomThresholds(
+              box.width,
+              box.height,
+              cfg,
+            ).tensionStartZoom;
+          }
           const safe = tensionStartZoom / cfg.tensionRelaxSafetyFactor;
           if (vp.zoom < safe) relaxedZoom = safe;
         }
@@ -553,8 +556,13 @@ export function WebGlCanvasView({
       }
 
       if (decision.action === 'zoom') {
+        const tensionCount = decision.tension?.nodeIds?.length ?? (decision.tension ? 1 : 0);
         const hint = decision.tension
-          ? `${decision.tension.mode === 'split' ? 'Dividing' : 'Absorbing'} ${Math.round(decision.tension.progress * 100)}%`
+          ? decision.tension.mode === 'split'
+            ? `Dividing ${Math.round(decision.tension.progress * 100)}%`
+            : tensionCount > 1
+              ? `Absorbing ${tensionCount} modules ${Math.round(decision.tension.progress * 100)}%`
+              : `Absorbing ${Math.round(decision.tension.progress * 100)}%`
           : null;
         activeTensionHintRef.current = hint;
         animator.setTension(decision.tension);
@@ -574,7 +582,7 @@ export function WebGlCanvasView({
       callbacksRef.current.onTelemetryChange(vp.zoom, null);
       callbacksRef.current.onFocalSplitOrAbsorb(
         decision.action,
-        decision.targetNodeId,
+        decision.targetNodeIds ?? decision.targetNodeId,
         decision.anchor,
       );
     };
