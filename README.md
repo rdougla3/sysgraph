@@ -1,47 +1,46 @@
-# SysGraph — Visual System & Codebase Graph Companion
+# SysGraph — Visual Architecture & System Graph
 
-**SysGraph** is a local-first architecture & codebase graph companion designed for AI-driven software engineering. It renders a continuous semantic-zoom graph—from **Cloudflare Workers, Docker Compose hosts, Databases, and GitHub Actions CI/CD** down to **Workspace Packages, Semantic Modules, and Source Files**—overlaid with live **Git architectural diffs** and powered by a **3-way MCP server**.
+[![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/SysGraph.sysgraph-vscode?label=VS%20Marketplace&color=2563eb)](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode)
+[![Open VSX Registry](https://img.shields.io/open-vsx/v/SysGraph/sysgraph-vscode?label=Open%20VSX&color=0ea5e9)](https://open-vsx.org/extension/SysGraph/sysgraph-vscode)
+[![CI](https://github.com/rdougla3/sysgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/rdougla3/sysgraph/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-slate.svg)](./LICENSE)
 
-Zero bundled LLMs. Zero API keys. Your own AI agent acts as the semantic intelligence layer via MCP.
+**SysGraph** is a local-first, WebGL2-accelerated architecture and codebase graph companion for **VS Code, Antigravity, Cursor, Windsurf, and VSCodium**. Built for understanding complex AI-generated codebases, microservices, cloud infrastructure, and live Git diffs side-by-side with your coding agent.
 
-## Quick Start
+**No bundled LLMs or API keys.** SysGraph combines fast deterministic parsers (Tree-sitter WASM, Cloudflare Wrangler, Docker Compose, GitHub Actions, Postgres/env) with a **3-way MCP server** so your existing AI agent acts as the semantic intelligence layer.
+
+## Install the Extension
+
+* **VS Code (Visual Studio Marketplace):** [SysGraph — Architecture & System Graph](https://marketplace.visualstudio.com/items?itemName=SysGraph.sysgraph-vscode) (`SysGraph.sysgraph-vscode`)
+* **Antigravity, Cursor, Windsurf & VSCodium (Open VSX):** [SysGraph on Open VSX Registry](https://open-vsx.org/extension/SysGraph/sysgraph-vscode) (`SysGraph.sysgraph-vscode`)
+* **GitHub Releases (`.vsix`):** [Download latest `.vsix`](https://github.com/rdougla3/sysgraph/releases)
+
+Once installed:
+1. Right-click any project folder in the Explorer and select **`Open in SysGraph`**, or open the **SysGraph** icon in the left Activity Bar (includes a 1-click **`Clone & Open SysGraph`** demo).
+2. Click **`Configure MCP Server`** (`$(plug)` icon in the SysGraph sidebar) to connect Antigravity, Cursor, Claude Code, or VS Code Copilot in one click.
+
+## Monorepo Architecture
+
+* `packages/schema` (`@sysgraph/schema`) — Zod graph, `.sysgraph.yaml` override config, and WebSocket/Webview protocol schemas.
+* `packages/engine` (`@sysgraph/engine`) — Deterministic infrastructure & Tree-sitter WASM code extractors, in-memory Git architectural differ, local token-authenticated daemon (`127.0.0.1`), and 3-way `stdio` MCP server.
+* `packages/ui` (`@sysgraph/ui`) — Pure WebGL2 instanced canvas engine with 4-pass Framebuffer Liquid Glass optics, SDF typography, Focal Mitosis spring physics, and off-thread ELK Web Worker layout.
+* `packages/vscode` (`sysgraph-vscode`) — Self-contained VS Code / Open VSX extension bundle.
+
+## Local Development
 
 ```bash
 pnpm install
 pnpm build
+pnpm typecheck
 pnpm test
+pnpm package:vsix
 ```
 
-### Run Standalone Local Server (Browser Canvas)
+### Run Standalone Browser Daemon
 
 ```bash
-# Single repo or multi-repo workspace
-node packages/engine/dist/cli.js serve /path/to/repo-a /path/to/repo-b
+node packages/engine/dist/cli.js serve /path/to/your/project
 ```
-
-### Add SysGraph 3-Way MCP Server to Your AI Agent
-
-Add this entry to your `mcp_config.json` (or run **`SysGraph: Copy MCP Server Configuration`** in VS Code):
-
-```json
-{
-  "mcpServers": {
-    "sysgraph": {
-      "command": "node",
-      "args": [
-        "/home/dougl/sandbox/sysgraph/packages/engine/dist/cli.js",
-        "mcp",
-        "/path/to/your/repo"
-      ]
-    }
-  }
-}
-```
-
-### Run the VS Code Extension
-
-1. Open `/home/dougl/sandbox/sysgraph` in VS Code / Antigravity / Cursor and press **`F5`** (`Run SysGraph VS Code Extension`), or package with `npx @vscode/vsce package` inside `packages/vscode`.
-2. Run **`SysGraph: Open Architecture Canvas`** (or click **`SysGraph`** in the bottom status bar) to open the interactive canvas side-by-side with your AI agent.
 
 ## 3-Way MCP Tools
 
