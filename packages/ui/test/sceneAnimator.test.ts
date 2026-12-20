@@ -3,6 +3,7 @@ import { SystemGraphSchema } from '@sysgraph/schema';
 import { computeSceneLayout } from '../src/layout/elkLayout.js';
 import { computePresetExpandedIds, computeVisibleSubgraph } from '../src/layout/semanticZoom.js';
 import { WebGlSceneAnimator, type AnimatedSceneSnapshot } from '../src/webgl/sceneAnimator.js';
+import { partitionOpticalPasses } from '../src/webgl/webglRenderer.js';
 
 describe('@sysgraph/ui WebGlSceneAnimator Z-elevation & foreground vs transit edge separation', () => {
   it('assigns agreed Z-hierarchy (0 / 1.0 / 2.0 / 2.1 / >=3.0) and splits foreground vs refracted transit edges', async () => {
@@ -113,6 +114,40 @@ describe('@sysgraph/ui WebGlSceneAnimator Z-elevation & foreground vs transit ed
 
     // 4. Animated edges (e.g. diffStatus='added') keep hasAnimatedEdges() active even when springs settle
     expect(animator.hasAnimatedEdges()).toBe(true);
+
+    // 5. Hovering a child module (group:a1, ownZ=2.1) while its parent container (service:a) enters
+    //    recombine surface tension (ownZ=2.5) must NEVER sort parent service:a on top of child group:a1!
+    //    Instead, service:a renders in Pass 3 and group:a1 renders in Pass 4's foreground glass sub-pass.
+    animator.setSelectedNode(null);
+    animator.setHoveredNode('group:a1');
+    animator.setTension({
+      nodeId: 'service:a',
+      nodeIds: ['service:a', 'service:b'],
+      mode: 'absorb',
+      progress: 0.65,
+    });
+    for (let i = 0; i < 30; i++) {
+      animator.stepFrame(0.016);
+    }
+
+    const tensionSnap = latestSnapshot!;
+    expect(tensionSnap.nodeById.get('service:a')?.ownZ).toBeCloseTo(2.5, 2);
+    expect(tensionSnap.nodeById.get('service:b')?.ownZ).toBeCloseTo(2.5, 2);
+    expect(tensionSnap.nodeById.get('group:a1')?.ownZ).toBeCloseTo(2.1, 1);
+    expect(tensionSnap.nodeById.get('group:a1')?.effectiveZ).toBeGreaterThanOrEqual(3.0);
+
+    const passes = partitionOpticalPasses(tensionSnap.nodes);
+    expect(passes.pass3ActiveGlass.map((n) => n.layout.id).sort()).toEqual([
+      'service:a',
+      'service:b',
+    ]);
+    expect(passes.pass4ForegroundLayers).toHaveLength(1);
+    expect(passes.pass4ForegroundLayers[0]?.glass.map((n) => n.layout.id)).toEqual([
+      'group:a1',
+    ]);
+    expect(passes.pass4ForegroundLayers[0]?.solid.map((n) => n.layout.id)).toEqual([
+      'group:b1',
+    ]);
 
     animator.dispose();
   });
