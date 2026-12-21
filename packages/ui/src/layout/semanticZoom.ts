@@ -411,6 +411,14 @@ function projectEdgesToVisibleAncestors(
       existing.diffStatus = mergeDiffStatusPriority(existing.diffStatus, edge.diffStatus);
       if (existing.kind === 'imports' && existing.weight > 1) {
         existing.label = `${existing.weight} imports`;
+      } else if (existing.kind === 'calls' && existing.weight > 1) {
+        if (!existing.label || existing.label !== edge.label) {
+          existing.label = `${existing.weight} HTTP calls`;
+        }
+      } else if (existing.kind === 'injects' && existing.weight > 1) {
+        if (!existing.label || existing.label !== edge.label) {
+          existing.label = `${existing.weight} DI bindings`;
+        }
       }
     }
   }

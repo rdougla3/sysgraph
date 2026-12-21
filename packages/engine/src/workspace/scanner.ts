@@ -30,6 +30,9 @@ const ALWAYS_IGNORED_DIRS = new Set([
   'test-results',
   '.vite-hooks',
   'target',
+  '.angular',
+  '.gradle',
+  '.mvn',
 ]);
 
 const MAX_FILE_SIZE_BYTES = 1_500_000; // Skip huge generated bundles > 1.5MB
