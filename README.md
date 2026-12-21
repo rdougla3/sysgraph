@@ -7,7 +7,7 @@
 
 **SysGraph** is a local-first, WebGL2-accelerated architecture and codebase graph companion for **VS Code, Antigravity, Cursor, Windsurf, and VSCodium**. Built for understanding complex AI-generated codebases, microservices, cloud infrastructure, and live Git diffs side-by-side with your coding agent.
 
-**No bundled LLMs or API keys.** SysGraph combines fast deterministic parsers (Tree-sitter WASM, Cloudflare Wrangler, Docker Compose, GitHub Actions, Postgres/env) with a **3-way MCP server** so your existing AI agent acts as the semantic intelligence layer.
+**No bundled LLMs or API keys.** SysGraph combines fast deterministic parsers (Tree-sitter WASM for TypeScript/JS, Java, and Python; Maven, Gradle, Angular, and npm/pnpm workspaces; cross-service REST/HTTP routes & clients; framework-general DI wiring; Cloudflare Wrangler, Docker Compose, GitHub Actions, and sanitized JDBC/Postgres/env configs) with a **3-way MCP server** so your existing AI agent acts as the semantic intelligence layer.
 
 ## Install
 

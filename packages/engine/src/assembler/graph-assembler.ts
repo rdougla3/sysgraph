@@ -19,12 +19,19 @@ import { PostgresAndEnvExtractor } from '../extractors/postgres-env.js';
 import { WranglerExtractor } from '../extractors/wrangler.js';
 import {
   toPosixPath,
+  type ExposedHttpRoute,
   type ExtractionContext,
   type Extractor,
+  type FileDiDescriptor,
+  type OutboundHttpCall,
+  type ProxyRouteRule,
   type ServiceEntrypointLink,
+  type ServiceRoutingMetadata,
   type VirtualFile,
   type WranglerClassLink,
 } from '../types.js';
+import { linkDependencyInjection } from './di-linker.js';
+import { linkHttpCallsToRoutes } from './http-linker.js';
 
 const DEFAULT_EXTRACTORS: Extractor[] = [
   new WranglerExtractor(),
@@ -65,6 +72,11 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
   const entrypointLinks: ServiceEntrypointLink[] = [];
   const exportedClasses = new Map<string, string>();
   const fileNodeByRelPath = new Map<string, string>();
+  const exposedHttpRoutes: ExposedHttpRoute[] = [];
+  const outboundHttpCalls: OutboundHttpCall[] = [];
+  const serviceRoutingMetadata: ServiceRoutingMetadata[] = [];
+  const proxyRouteRules: ProxyRouteRule[] = [];
+  const fileDiDescriptors: FileDiDescriptor[] = [];
 
   for (const extractor of extractors) {
     const res = await extractor.extract(ctx);
@@ -78,6 +90,11 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
     if (res.fileNodeByRelPath) {
       for (const [k, v] of res.fileNodeByRelPath.entries()) fileNodeByRelPath.set(k, v);
     }
+    if (res.exposedHttpRoutes) exposedHttpRoutes.push(...res.exposedHttpRoutes);
+    if (res.outboundHttpCalls) outboundHttpCalls.push(...res.outboundHttpCalls);
+    if (res.serviceRoutingMetadata) serviceRoutingMetadata.push(...res.serviceRoutingMetadata);
+    if (res.proxyRouteRules) proxyRouteRules.push(...res.proxyRouteRules);
+    if (res.fileDiDescriptors) fileDiDescriptors.push(...res.fileDiDescriptors);
   }
 
   // 1. Reconcile inferred Postgres nodes with explicit Docker / Hyperdrive Postgres nodes per repo
@@ -88,6 +105,23 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
 
   // 3. Link Cloudflare Durable Objects / Workflows -> exported TS classes, and service entrypoints -> code modules/files
   linkInfraToCode(classLinks, entrypointLinks, exportedClasses, fileNodeByRelPath, nodes, edges);
+
+  // 3b. Link cross-language & cross-service REST / HTTP calls -> exposed controller routes
+  linkHttpCallsToRoutes({
+    exposedRoutes: exposedHttpRoutes,
+    outboundCalls: outboundHttpCalls,
+    serviceRouting: serviceRoutingMetadata,
+    proxyRules: proxyRouteRules,
+    nodes,
+    edges,
+  });
+
+  // 3c. Tag DI providers/consumers & resolve @Bean/@Produces/provider factories + interface-to-implementation IoC wiring
+  linkDependencyInjection({
+    descriptors: fileDiDescriptors,
+    nodes,
+    edges,
+  });
 
   // 4. Prune empty placeholder `service:repo:<id>` if specialized Worker/App services own all groups or link orphan DBs
   pruneEmptyPlaceholderServices(nodes, edges);
@@ -153,7 +187,7 @@ function reconcileDatabasesAndServices(
       nodes.delete(inferredPgId);
     }
 
-    // Wire backend application services in this repo (e.g. apps/server or single-app repo) to repo databases if not yet wired
+    // Wire backend application services in this repo to their discovered databases
     const repoDbs = Array.from(nodes.values()).filter(
       (n) =>
         n.repoId === root.id &&
@@ -161,21 +195,38 @@ function reconcileDatabasesAndServices(
         (n.id.startsWith('database:env:') || n.id.startsWith('database:inferred-postgres:')),
     );
     if (repoDbs.length > 0) {
-      const candidateServices = Array.from(nodes.values()).filter(
-        (n) =>
-          n.repoId === root.id &&
-          n.kind === 'service' &&
-          (n.id === `service:app:${root.id}:server` ||
-            n.id === `service:app:${root.id}:api` ||
-            n.id === `service:repo:${root.id}`),
+      const repoServices = Array.from(nodes.values()).filter(
+        (n) => n.repoId === root.id && n.kind === 'service',
       );
-      const primarySvc =
-        candidateServices.find((s) => s.id.endsWith(':server') || s.id.endsWith(':api')) ??
-        candidateServices[0];
-      if (primarySvc) {
-        for (const db of repoDbs) {
+      for (const db of repoDbs) {
+        const dbSourceRel = db.sourceLocation?.filePath ?? '';
+        // Match deepest service whose dirRelPath encloses the config/env file that declared this database
+        let matchedSvc: GraphNode | undefined;
+        let bestDirLen = -1;
+        for (const svc of repoServices) {
+          const svcDir = (svc.metadata.dirRelPath as string | undefined) ?? '';
+          if (svcDir && (dbSourceRel === svcDir || dbSourceRel.startsWith(`${svcDir}/`))) {
+            if (svcDir.length > bestDirLen) {
+              matchedSvc = svc;
+              bestDirLen = svcDir.length;
+            }
+          }
+        }
+        if (!matchedSvc) {
+          const candidateServices = repoServices.filter(
+            (n) =>
+              n.id === `service:app:${root.id}:server` ||
+              n.id === `service:app:${root.id}:api` ||
+              n.id === `service:repo:${root.id}`,
+          );
+          matchedSvc =
+            candidateServices.find((s) => s.id.endsWith(':server') || s.id.endsWith(':api')) ??
+            candidateServices[0] ??
+            repoServices[0];
+        }
+        if (matchedSvc) {
           upsertEdge(edges, {
-            from: primarySvc.id,
+            from: matchedSvc.id,
             to: db.id,
             kind: 'connects_to',
             label: (db.metadata.envKey as string | undefined) ?? 'SQL',
@@ -485,13 +536,39 @@ function syncHierarchyAndLiftEdges(
     }
   }
 
-  // Lift Tier 3 file -> file `imports` edges up to Tier 2 (group -> group) and Tier 1 (service -> service)
-  const ancestorOfTier = (nodeId: string, targetTier: 1 | 2): string | null => {
+  // Lift Tier 3 file -> file `imports` & HTTP/REST `calls` edges up to Tier 2 (group -> group) and Tier 1 (service -> service)
+  const topAncestorOfTier = (nodeId: string, targetTier: 1 | 2): string | null => {
+    let cur = nodes.get(nodeId);
+    let best: string | null = null;
+    const visited = new Set<string>();
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      if (cur.tier === targetTier) {
+        best = cur.id;
+        if (targetTier === 1) return best;
+      }
+      cur = cur.parentId ? nodes.get(cur.parentId) : undefined;
+    }
+    return best;
+  };
+
+  const isAncestorOf = (candidateAncestorId: string, nodeId: string): boolean => {
+    let cur = nodes.get(nodeId);
+    const visited = new Set<string>();
+    while (cur?.parentId && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      if (cur.parentId === candidateAncestorId) return true;
+      cur = nodes.get(cur.parentId);
+    }
+    return false;
+  };
+
+  const immediateAncestorOfTier2 = (nodeId: string): string | null => {
     let cur = nodes.get(nodeId);
     const visited = new Set<string>();
     while (cur && !visited.has(cur.id)) {
       visited.add(cur.id);
-      if (cur.tier === targetTier) return cur.id;
+      if (cur.tier === 2) return cur.id;
       cur = cur.parentId ? nodes.get(cur.parentId) : undefined;
     }
     return null;
@@ -499,38 +576,70 @@ function syncHierarchyAndLiftEdges(
 
   const liftedBuckets = new Map<
     string,
-    { from: string; to: string; underlyingIds: string[] }
+    {
+      from: string;
+      to: string;
+      kind: 'imports' | 'calls' | 'injects';
+      underlyingIds: string[];
+      totalWeight: number;
+      singleLabel?: string;
+    }
   >();
 
-  for (const e of Array.from(edges.values())) {
-    if (e.kind !== 'imports') continue;
-
-    for (const tier of [2, 1] as const) {
-      const ancFrom = ancestorOfTier(e.from, tier);
-      const ancTo = ancestorOfTier(e.to, tier);
-      if (ancFrom && ancTo && ancFrom !== ancTo) {
-        const key = `${ancFrom}->${ancTo}:tier${tier}`;
-        let bucket = liftedBuckets.get(key);
-        if (!bucket) {
-          bucket = { from: ancFrom, to: ancTo, underlyingIds: [] };
-          liftedBuckets.set(key, bucket);
-        }
-        bucket.underlyingIds.push(e.id);
-      }
+  const recordLiftedPair = (ancFrom: string | null, ancTo: string | null, e: GraphEdge) => {
+    if (!ancFrom || !ancTo || ancFrom === ancTo) return;
+    if (isAncestorOf(ancFrom, ancTo) || isAncestorOf(ancTo, ancFrom)) return;
+    const key = `${ancFrom}->${ancTo}:${e.kind}`;
+    let bucket = liftedBuckets.get(key);
+    if (!bucket) {
+      bucket = {
+        from: ancFrom,
+        to: ancTo,
+        kind: e.kind as 'imports' | 'calls' | 'injects',
+        underlyingIds: [],
+        totalWeight: 0,
+        singleLabel: e.label,
+      };
+      liftedBuckets.set(key, bucket);
     }
+    if (!bucket.underlyingIds.includes(e.id)) {
+      bucket.underlyingIds.push(e.id);
+      bucket.totalWeight += e.weight ?? 1;
+    }
+  };
+
+  for (const e of Array.from(edges.values())) {
+    if (e.kind !== 'imports' && e.kind !== 'calls' && e.kind !== 'injects') continue;
+
+    recordLiftedPair(topAncestorOfTier(e.from, 1), topAncestorOfTier(e.to, 1), e);
+    recordLiftedPair(topAncestorOfTier(e.from, 2), topAncestorOfTier(e.to, 2), e);
+    recordLiftedPair(immediateAncestorOfTier2(e.from), immediateAncestorOfTier2(e.to), e);
   }
 
   for (const bucket of liftedBuckets.values()) {
-    const id = `edge:lifted:${bucket.from}->${bucket.to}:imports`;
+    const id = `edge:lifted:${bucket.from}->${bucket.to}:${bucket.kind}`;
+    const count = bucket.totalWeight;
+    const label =
+      bucket.kind === 'calls'
+        ? count === 1 && bucket.underlyingIds.length === 1
+          ? bucket.singleLabel ?? 'REST call'
+          : `${count} HTTP calls`
+        : bucket.kind === 'injects'
+          ? count === 1 && bucket.underlyingIds.length === 1
+            ? bucket.singleLabel ?? 'DI binding'
+            : `${count} DI bindings`
+          : count > 1
+            ? `${count} imports`
+            : 'imports';
     edges.set(
       id,
       GraphEdgeSchema.parse({
         id,
         from: bucket.from,
         to: bucket.to,
-        kind: 'imports',
-        label: bucket.underlyingIds.length > 1 ? `${bucket.underlyingIds.length} imports` : 'imports',
-        weight: bucket.underlyingIds.length,
+        kind: bucket.kind,
+        label,
+        weight: count,
         lifted: true,
         underlyingEdgeIds: bucket.underlyingIds,
       }),

@@ -29,6 +29,10 @@ const ALWAYS_IGNORED_GIT_SEGMENTS = new Set([
   '__pycache__',
   'playwright-report',
   'test-results',
+  'target',
+  '.angular',
+  '.gradle',
+  '.mvn',
 ]);
 
 // Process-wide LRU-style cache for git blob texts keyed by immutable 40-char git blob SHA

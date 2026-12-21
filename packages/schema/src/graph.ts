@@ -33,6 +33,7 @@ export const EdgeKindSchema = z.enum([
   'deploys_to',
   'routes_to',
   'calls',
+  'injects',
   'connects_to',
   'imports',
 ]);

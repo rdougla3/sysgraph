@@ -202,7 +202,11 @@ export class DaemonManager implements vscode.Disposable {
         p.includes('/.git/objects/') ||
         p.includes('/.git/logs/') ||
         p.includes('/dist/') ||
+        p.includes('/target/') ||
+        p.includes('/.angular/') ||
+        p.includes('/.gradle/') ||
         p.includes('/.wrangler/') ||
+        p.endsWith('.class') ||
         p.endsWith('.lock')
       );
     };

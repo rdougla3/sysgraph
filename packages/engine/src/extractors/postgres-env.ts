@@ -1,8 +1,11 @@
+import { parse as parseYaml } from 'yaml';
 import { GraphEdgeSchema, GraphNodeSchema, type GraphEdge, type GraphNode } from '@sysgraph/schema';
 import type { ExtractionContext, ExtractionResult, Extractor } from '../types.js';
+import { flattenYamlConfig, parseJavaPropertiesText } from './build-topology.js';
 
 const ENV_FILE_RE = /(?:^|\/)(?:\.env(?:\.[a-zA-Z0-9_-]+)?|\.dev\.vars(?:\.[a-zA-Z0-9_-]+)?)$/;
-const SQL_MIGRATION_RE = /(?:^|\/)(?:migrations|drizzle|prisma\/migrations)\/[^/]+\.sql$/i;
+const APP_CONFIG_RE = /(?:^|\/)(?:application|bootstrap)(?:-[a-zA-Z0-9_-]+)?\.(?:properties|ya?ml)$/;
+const SQL_MIGRATION_RE = /(?:^|\/)(?:migrations|drizzle|prisma\/migrations|db\/migration)\/[^/]+\.sql$/i;
 const PRISMA_SCHEMA_RE = /(?:^|\/)prisma\/schema\.prisma$/;
 const DRIZZLE_CONFIG_RE = /(?:^|\/)drizzle\.config\.(?:ts|js|mjs|cjs)$/;
 
@@ -50,42 +53,79 @@ export function extractSanitizedEndpointsFromEnvText(raw: string): SanitizedConn
     ) {
       val = val.slice(1, -1).trim();
     }
-    if (!val || !val.includes('://')) continue;
-
-    const schemeMatch = val.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-    if (!schemeMatch?.[1]) continue;
-    const scheme = schemeMatch[1].toLowerCase();
-
-    let subkind: SanitizedConnectionEndpoint['subkind'] | null = null;
-    if (scheme === 'postgres' || scheme === 'postgresql') subkind = 'postgres';
-    else if (scheme === 'redis' || scheme === 'rediss') subkind = 'redis';
-    else if (scheme === 'mysql' || scheme === 'mariadb') subkind = 'mysql';
-    else if (scheme === 'mongodb' || scheme === 'mongodb+srv') subkind = 'mongodb';
-    else if (scheme === 's3') subkind = 's3-storage';
-
-    if (!subkind) continue;
-
-    try {
-      const parsed = new URL(val);
-      // Immediately discard username, password, and search params
-      const host = parsed.hostname || 'localhost';
-      const port = parsed.port || undefined;
-      const dbName = parsed.pathname.replace(/^\/+/, '').split('/')[0] || undefined;
-
-      endpoints.push({
-        envKey,
-        scheme,
-        host,
-        port,
-        database: dbName,
-        subkind,
-      });
-    } catch {
-      // Ignore malformed/interpolated URLs without leaking raw text
+    const parsedEndpoint = parseSanitizedDatabaseUrlValue(envKey, val);
+    if (parsedEndpoint) {
+      endpoints.push(parsedEndpoint);
     }
   }
 
   return endpoints;
+}
+
+/**
+ * Parses standard database/broker URLs as well as Java `jdbc:` / `r2dbc:` connection URLs
+ * (e.g. `jdbc:postgresql://host:5432/orders_db`), strictly discarding all credentials & query params.
+ */
+export function parseSanitizedDatabaseUrlValue(
+  envKey: string,
+  rawVal: string,
+): SanitizedConnectionEndpoint | null {
+  let val = rawVal.trim();
+  // Unwrap Spring `${ENV_VAR:jdbc:postgresql://...}` default values safely
+  const placeholderMatch = val.match(/^\$\{[^}:]+:([^}]+)\}$/);
+  if (placeholderMatch?.[1]) {
+    val = placeholderMatch[1].trim();
+  }
+
+  // Strip Java JDBC / R2DBC prefix (`jdbc:postgresql://...`, `r2dbc:pool:postgresql://...`)
+  val = val.replace(/^(?:jdbc|r2dbc):(?:pool:)?/i, '');
+
+  // Handle in-memory / file H2 or SQLite URLs without `://` (`h2:mem:testdb`)
+  const h2Match = val.match(/^h2:(?:mem|file):([a-zA-Z0-9_.-]+)/i);
+  if (h2Match?.[1]) {
+    return {
+      envKey,
+      scheme: 'jdbc:h2',
+      host: 'in-memory',
+      database: h2Match[1],
+      subkind: 'postgres',
+    };
+  }
+
+  if (!val || !val.includes('://')) return null;
+
+  const schemeMatch = val.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+  if (!schemeMatch?.[1]) return null;
+  const scheme = schemeMatch[1].toLowerCase();
+
+  let subkind: SanitizedConnectionEndpoint['subkind'] | null = null;
+  if (scheme === 'postgres' || scheme === 'postgresql') subkind = 'postgres';
+  else if (scheme === 'redis' || scheme === 'rediss') subkind = 'redis';
+  else if (scheme === 'mysql' || scheme === 'mariadb') subkind = 'mysql';
+  else if (scheme === 'mongodb' || scheme === 'mongodb+srv') subkind = 'mongodb';
+  else if (scheme === 's3') subkind = 's3-storage';
+
+  if (!subkind) return null;
+
+  try {
+    const parsed = new URL(val);
+    if (!parsed.hostname || parsed.hostname.includes('${')) return null;
+    // Immediately discard username, password, and search params
+    const host = parsed.hostname || 'localhost';
+    const port = parsed.port || undefined;
+    const dbName = parsed.pathname.replace(/^\/+/, '').split(/[;/]/)[0] || undefined;
+
+    return {
+      envKey,
+      scheme,
+      host,
+      port,
+      database: dbName,
+      subkind,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export class PostgresAndEnvExtractor implements Extractor {
@@ -145,6 +185,48 @@ export class PostgresAndEnvExtractor implements Extractor {
           }
         } catch {
           // Ignore unreadable env files
+        }
+      }
+
+      // Also scan Java/Spring/Quarkus/Micronaut `application.properties` & `application.yml` for sanitized JDBC/R2DBC/Mongo/Redis endpoints
+      for (const cf of repoFiles.filter((f) => APP_CONFIG_RE.test(f.relPath))) {
+        try {
+          const raw = await cf.readText();
+          const flat = cf.relPath.endsWith('.properties')
+            ? parseJavaPropertiesText(raw)
+            : flattenYamlConfig(parseYaml(raw));
+          for (const [k, v] of flat.entries()) {
+            const ep = parseSanitizedDatabaseUrlValue(k, v);
+            if (ep) {
+              discoveredEndpoints.push({ ...ep, sourceFile: cf.relPath });
+            }
+          }
+          const redisHost = flat.get('spring.data.redis.host') ?? flat.get('spring.redis.host');
+          if (redisHost && !redisHost.includes('${')) {
+            const redisPort = flat.get('spring.data.redis.port') ?? flat.get('spring.redis.port');
+            discoveredEndpoints.push({
+              envKey: 'spring.data.redis.host',
+              scheme: 'redis',
+              host: redisHost.trim(),
+              port: redisPort && /^\d+$/.test(redisPort) ? redisPort : undefined,
+              subkind: 'redis',
+              sourceFile: cf.relPath,
+            });
+          }
+        } catch {
+          // Ignore malformed config file
+        }
+      }
+
+      // Also check pom.xml / build.gradle for PostgreSQL JDBC driver
+      for (const bf of repoFiles.filter((f) => /(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?)$/.test(f.relPath))) {
+        try {
+          const raw = await bf.readText();
+          if (/\bpostgresql\b/i.test(raw)) {
+            usesPostgresDriver = true;
+          }
+        } catch {
+          // Ignore read errors
         }
       }
 
