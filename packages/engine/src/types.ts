@@ -8,6 +8,10 @@ export interface VirtualFile {
   relPath: string;
   /** Absolute filesystem path */
   absPath: string;
+  /** File byte size on disk when known */
+  sizeBytes?: number;
+  /** True when the file is known binary or exceeds inline UTF-8 parse budget */
+  isBinary?: boolean;
   /** Optional pre-known content hash or git blob SHA for instant cache lookup */
   contentHash?: string;
   /** Lazy UTF-8 content loader */
@@ -114,13 +118,56 @@ export interface RawDiInjection {
   isCollection?: boolean;
 }
 
+export type SocketTransportProtocol = 'UDP' | 'TCP' | 'UNIX' | 'RAW' | 'SOCKET';
+
+export interface WireCodecDecl {
+  /** Name of the serializer or deserializer function/method */
+  functionName: string;
+  /** Simple name of the structured wire payload type (e.g. "FramePoseHeader") */
+  wireType: string;
+  direction: 'serialize' | 'deserialize';
+  /** Optional enclosing class/struct name if declared as a member method */
+  ownerType?: string;
+}
+
+export interface SocketWrapperDecl {
+  functionName: string;
+  direction: 'tx' | 'rx';
+  protocol: SocketTransportProtocol;
+  ownerType?: string;
+  directWireTypes: string[];
+}
+
+export interface FileWireDescriptor {
+  repoId: string;
+  fileNodeId: string;
+  serviceNodeId: string;
+  groupNodeId: string;
+  /** Declared wire-struct serializers/deserializers in this file */
+  declaredCodecs: WireCodecDecl[];
+  /** Declared socket TX/RX functions/methods (containing sendto/recvfrom/send/recv/etc.) */
+  declaredSocketWrappers: SocketWrapperDecl[];
+  /** Socket protocols created or bound in this file (`socket(AF_INET, SOCK_DGRAM, ...)`) */
+  socketProtocols: SocketTransportProtocol[];
+  /** Struct types directly copied/cast into or from socket buffers in this file */
+  directSocketTxTypes: string[];
+  directSocketRxTypes: string[];
+  /** Simple names of functions/methods invoked by executable code in this file */
+  calledFunctions: string[];
+  /** Resolved intra-repo fileNodeIds imported/included by this file */
+  resolvedImportFileIds: string[];
+  /** True if this file is a C/C++ header */
+  isHeader?: boolean;
+}
+
 export interface FileDiDescriptor {
   repoId: string;
   fileNodeId: string;
   serviceNodeId: string;
   groupNodeId: string;
-  language: 'java' | 'typescript' | 'python';
+  language: 'java' | 'typescript' | 'python' | 'cpp';
   javaPackage?: string;
+  cppNamespace?: string;
   explicitImports: string[];
   wildcardPackages: string[];
   /** Resolved intra-repo fileNodeIds imported by this file (for exact contract disambiguation) */
@@ -152,6 +199,7 @@ export interface ExtractionResult {
   serviceRoutingMetadata?: ServiceRoutingMetadata[];
   proxyRouteRules?: ProxyRouteRule[];
   fileDiDescriptors?: FileDiDescriptor[];
+  fileWireDescriptors?: FileWireDescriptor[];
 }
 
 export interface Extractor {

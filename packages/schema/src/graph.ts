@@ -106,6 +106,7 @@ export type WorkspaceRoot = z.infer<typeof WorkspaceRootSchema>;
 export const SystemGraphStatsSchema = z.object({
   totalNodes: z.number().int().nonnegative(),
   totalEdges: z.number().int().nonnegative(),
+  scannedFiles: z.number().int().nonnegative().default(0),
   byKind: z.record(z.string(), z.number().int().nonnegative()).default({}),
   diffCounts: DiffCountsSchema,
 });

@@ -21,7 +21,7 @@ Search **`SysGraph`** in the Extensions view of VS Code, Antigravity, Cursor, Wi
 ## Key Features
 
 * **WebGL2 Liquid Glass Canvas & Focal Mitosis:** Scroll-zoom over any service or package to divide it smoothly around your cursor while sibling nodes push aside, or jump globally across `Infra & Services`, `Modules`, and `Files` tiers.
-* **Full-System Extraction:** Automatically maps TypeScript/JS, Angular, Java (plain, Maven, Gradle, Spring, Jakarta/JAX-RS), and Python codebases, multi-module monorepos & microservices, cross-stack HTTP/REST API calls, framework-general Dependency Injection (`@Bean`/`@Produces`/provider factories & interface-to-implementation IoC), Cloudflare Workers (`wrangler.toml`/`.jsonc`, D1, R2, KV, Queues, Durable Objects, Hyperdrive), Docker Compose stacks, GitHub Actions CI/CD pipelines, and sanitized JDBC/database connections.
+* **Full-System Extraction:** Automatically maps TypeScript/JS, Angular, Java (plain, Maven, Gradle, Spring, Jakarta/JAX-RS), Python, and C++ codebases, multi-module monorepos & microservices, cross-stack HTTP/REST API calls, framework-general Dependency Injection (`@Bean`/`@Produces`/provider factories & interface-to-implementation IoC), Cloudflare Workers (`wrangler.toml`/`.jsonc`, D1, R2, KV, Queues, Durable Objects, Hyperdrive), Docker Compose stacks, GitHub Actions CI/CD pipelines, and sanitized JDBC/database connections.
 * **Live Git Architectural Diffs:** Toggle **`vs HEAD`**, **`vs main`**, and **`Changed Only`** to inspect newly added, modified, or removed modules and dependencies in real time.
 * **3-Way Agent MCP Integration:** Copy any node's `sysgraph://node/<id>` handle from the canvas into chat, or ask your agent to trace flows onto the canvas via `highlight_path` and `focus_node`.
 

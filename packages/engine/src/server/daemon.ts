@@ -487,7 +487,15 @@ export class SysGraphDaemon {
             norm.endsWith('.lock') ||
             norm.includes('node_modules/') ||
             norm.includes('/dist/') ||
-            norm.startsWith('dist/')
+            norm.startsWith('dist/') ||
+            norm.includes('/build/') ||
+            norm.startsWith('build/') ||
+            norm.includes('/cmake-build-') ||
+            norm.startsWith('cmake-build-') ||
+            norm.includes('/target/') ||
+            norm.startsWith('target/') ||
+            norm.includes('/out/') ||
+            norm.startsWith('out/')
           ) {
             return;
           }
@@ -533,6 +541,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 }
 
 const DIRECTORY_ENTRY_CANDIDATES = [
+  'CMakeLists.txt',
   'src/index.ts',
   'src/index.tsx',
   'index.ts',
@@ -540,6 +549,10 @@ const DIRECTORY_ENTRY_CANDIDATES = [
   'src/main.ts',
   'src/main.tsx',
   'src/App.tsx',
+  'src/main.cpp',
+  'main.cpp',
+  'src/main.c',
+  'main.c',
   'main.py',
   '__init__.py',
   'pom.xml',

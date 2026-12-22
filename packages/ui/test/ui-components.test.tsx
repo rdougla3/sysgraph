@@ -3,6 +3,11 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 import { SystemGraphSchema } from '@sysgraph/schema';
+import {
+  CanvasNoticeBanner,
+  SYSGRAPH_ISSUES_URL,
+  SYSGRAPH_REPO_URL,
+} from '../src/components/CanvasNoticeBanner.js';
 import { ContextMenu } from '../src/components/ContextMenu.js';
 import { GlassLabPanel } from '../src/components/GlassLabPanel.js';
 import { HighlightBanner } from '../src/components/HighlightBanner.js';
@@ -254,6 +259,68 @@ describe('@sysgraph/ui ELK serializable scene layout & UI controls', () => {
     });
     expect(container.textContent).toContain('Collapse in-place');
     expect(container.textContent).not.toContain('Expand in-place');
+
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('renders distinct WebGL2-unavailable and unsupported-workspace notice banners with GitHub / browser actions', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onOpenExternal = vi.fn();
+
+    // 1. WebGL2 unavailable banner with external browser fallback
+    act(() => {
+      root.render(
+        <CanvasNoticeBanner
+          kind="webgl_unavailable"
+          standaloneBrowserUrl="http://127.0.0.1:43210/?token=abc"
+          onOpenExternalUrl={onOpenExternal}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('WebGL2 GPU Acceleration Unavailable');
+    const browserBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Open Canvas in External Browser'),
+    );
+    expect(browserBtn).toBeDefined();
+    act(() => {
+      browserBtn!.click();
+    });
+    expect(onOpenExternal).toHaveBeenCalledWith('http://127.0.0.1:43210/?token=abc');
+
+    // 2. Non-empty workspace with 0 parsable nodes -> GitHub feature request / PR CTA
+    onOpenExternal.mockClear();
+    act(() => {
+      root.render(
+        <CanvasNoticeBanner
+          kind="no_parsable_content"
+          scannedFiles={14}
+          onOpenExternalUrl={onOpenExternal}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('No Supported Languages or Manifests Detected');
+    expect(container.textContent).toContain('14 files');
+    const requestBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Request Language or Framework'),
+    );
+    const contributeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Contribute on GitHub'),
+    );
+    expect(requestBtn).toBeDefined();
+    expect(contributeBtn).toBeDefined();
+    act(() => {
+      requestBtn!.click();
+      contributeBtn!.click();
+    });
+    expect(onOpenExternal).toHaveBeenNthCalledWith(1, SYSGRAPH_ISSUES_URL);
+    expect(onOpenExternal).toHaveBeenNthCalledWith(2, SYSGRAPH_REPO_URL);
 
     act(() => {
       root.unmount();
