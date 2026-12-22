@@ -13,6 +13,7 @@ export interface TopToolbarProps {
   changedOnly: boolean;
   onToggleChangedOnly: () => void;
   diffCounts: DiffCounts;
+  readOnly?: boolean;
   connected: boolean;
   glassLabOpen: boolean;
   onToggleGlassLab: () => void;
@@ -31,6 +32,7 @@ export function TopToolbar({
   changedOnly,
   onToggleChangedOnly,
   diffCounts,
+  readOnly,
   connected,
   glassLabOpen,
   onToggleGlassLab,
@@ -178,65 +180,69 @@ export function TopToolbar({
         </button>
       </div>
 
-      <span role="separator" aria-orientation="vertical" className="sg-separator" />
+      {!readOnly && (
+        <>
+          <span role="separator" aria-orientation="vertical" className="sg-separator" />
 
-      {/* Live Git Architectural Diff Mode */}
-      <div role="group" aria-label="Git architectural diff mode" className="sg-toolbar-group">
-        <GitCompare
-          size={14}
-          aria-hidden="true"
-          style={{ color: 'var(--sg-text-muted)', marginInlineEnd: 2 }}
-        />
-        <button
-          type="button"
-          className="sg-btn"
-          aria-pressed={diffMode === 'off'}
-          onClick={() => onSetDiffMode('off')}
-        >
-          Diff Off
-        </button>
-        <button
-          type="button"
-          className="sg-btn"
-          aria-pressed={diffMode === 'working'}
-          onClick={() => onSetDiffMode('working')}
-          title="Compare working tree against HEAD"
-        >
-          vs HEAD
-        </button>
-        <button
-          type="button"
-          className="sg-btn"
-          aria-pressed={diffMode === 'branch'}
-          onClick={() => onSetDiffMode('branch')}
-          title="Compare current workspace against main branch"
-        >
-          vs main
-        </button>
+          {/* Live Git Architectural Diff Mode */}
+          <div role="group" aria-label="Git architectural diff mode" className="sg-toolbar-group">
+            <GitCompare
+              size={14}
+              aria-hidden="true"
+              style={{ color: 'var(--sg-text-muted)', marginInlineEnd: 2 }}
+            />
+            <button
+              type="button"
+              className="sg-btn"
+              aria-pressed={diffMode === 'off'}
+              onClick={() => onSetDiffMode('off')}
+            >
+              Diff Off
+            </button>
+            <button
+              type="button"
+              className="sg-btn"
+              aria-pressed={diffMode === 'working'}
+              onClick={() => onSetDiffMode('working')}
+              title="Compare working tree against HEAD"
+            >
+              vs HEAD
+            </button>
+            <button
+              type="button"
+              className="sg-btn"
+              aria-pressed={diffMode === 'branch'}
+              onClick={() => onSetDiffMode('branch')}
+              title="Compare current workspace against main branch"
+            >
+              vs main
+            </button>
 
-        {diffMode !== 'off' && (
-          <button
-            type="button"
-            className="sg-btn"
-            aria-pressed={changedOnly}
-            onClick={onToggleChangedOnly}
-            title="Filter canvas to architecturally changed nodes"
-          >
-            Changed Only
-            {totalDiff > 0 && (
-              <span className="sg-diff-pill">
-                {diffCounts.added > 0 && <span className="sg-diff-added">+{diffCounts.added}</span>}
-                {diffCounts.modified > 0 && (
-                  <span className="sg-diff-modified">~{diffCounts.modified}</span>
+            {diffMode !== 'off' && (
+              <button
+                type="button"
+                className="sg-btn"
+                aria-pressed={changedOnly}
+                onClick={onToggleChangedOnly}
+                title="Filter canvas to architecturally changed nodes"
+              >
+                Changed Only
+                {totalDiff > 0 && (
+                  <span className="sg-diff-pill">
+                    {diffCounts.added > 0 && <span className="sg-diff-added">+{diffCounts.added}</span>}
+                    {diffCounts.modified > 0 && (
+                      <span className="sg-diff-modified">~{diffCounts.modified}</span>
+                    )}
+                    {diffCounts.removed > 0 && (
+                      <span className="sg-diff-removed">-{diffCounts.removed}</span>
+                    )}
+                  </span>
                 )}
-                {diffCounts.removed > 0 && (
-                  <span className="sg-diff-removed">-{diffCounts.removed}</span>
-                )}
-              </span>
+              </button>
             )}
-          </button>
-        )}
-      </div>
+          </div>
+        </>
+      )}
 
       <span role="separator" aria-orientation="vertical" className="sg-separator" />
 
@@ -262,15 +268,17 @@ export function TopToolbar({
           <Search size={13} aria-hidden="true" />
           Search
         </button>
-        <button
-          type="button"
-          className="sg-btn"
-          onClick={onRefresh}
-          aria-label="Refresh system graph"
-          title={connected ? 'Connected to SysGraph daemon — click to refresh' : 'Reconnecting...'}
-        >
-          <RefreshCw size={13} aria-hidden="true" />
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            className="sg-btn"
+            onClick={onRefresh}
+            aria-label="Refresh system graph"
+            title={connected ? 'Connected to SysGraph daemon — click to refresh' : 'Reconnecting...'}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+          </button>
+        )}
       </div>
     </div>
   );

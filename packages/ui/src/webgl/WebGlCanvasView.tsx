@@ -159,9 +159,22 @@ export function WebGlCanvasView({
       };
     });
 
+    let previousSize: DOMRect | undefined;
     const syncSize = () => {
       const r = wrap.getBoundingClientRect();
       renderer.resize(r.width, r.height, window.devicePixelRatio || 1);
+      // Keep the same world point centered when an embedded snapshot is expanded.
+      if (import.meta.env.MODE === 'snapshot' && previousSize && lastSnapshotRef.current &&
+          (previousSize.width !== r.width || previousSize.height !== r.height)) {
+        const vp = animator.getViewport();
+        animator.cancelCameraLock();
+        animator.setViewportImmediate({
+          ...vp,
+          x: vp.x + (r.width - previousSize.width) / 2,
+          y: vp.y + (r.height - previousSize.height) / 2,
+        });
+      }
+      previousSize = r;
       if (pendingResizeFitRef.current && r.width > 20 && r.height > 20) {
         const deferred = pendingResizeFitRef.current;
         pendingResizeFitRef.current = null;
