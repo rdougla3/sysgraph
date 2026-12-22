@@ -14,6 +14,7 @@ import type {
 } from '@sysgraph/schema';
 import { assembleGraphFromFiles } from '../assembler/graph-assembler.js';
 import { toPosixPath, type VirtualFile } from '../types.js';
+import { isBinaryResourcePath } from '../workspace/scanner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,6 +23,10 @@ const ALWAYS_IGNORED_GIT_SEGMENTS = new Set([
   'dist',
   'dist-cloudflare',
   'build',
+  'cmake-build-debug',
+  'cmake-build-release',
+  'cmake-build-relwithdebinfo',
+  'cmake-build-minsizerel',
   'coverage',
   '.wrangler',
   '.astro',
@@ -219,14 +224,17 @@ async function buildVirtualFilesFromGitRef(
     if (segments.some((seg) => ALWAYS_IGNORED_GIT_SEGMENTS.has(seg))) continue;
     if (isExtraIgnored?.(relPath)) continue;
 
+    const isBinary = isBinaryResourcePath(relPath);
     out.push({
       repoId: root.id,
       repoName: root.name,
       repoRoot: root.path,
       relPath,
       absPath: path.join(root.path, relPath),
+      isBinary,
       contentHash: blobSha,
       readText: async () => {
+        if (isBinary) return '';
         const hit = gitBlobCache.get(blobSha);
         if (hit !== undefined) return hit;
         const { stdout: blobText } = await execFileAsync('git', ['cat-file', '-p', blobSha], {
@@ -393,6 +401,7 @@ function mergeDiffIntoGraph(
     stats: {
       totalNodes: finalNodes.length,
       totalEdges: finalEdges.length,
+      scannedFiles: currentGraph.stats.scannedFiles,
       byKind,
       diffCounts: totalDiffCounts,
     },

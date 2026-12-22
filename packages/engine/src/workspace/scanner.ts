@@ -17,6 +17,10 @@ const ALWAYS_IGNORED_DIRS = new Set([
   'dist',
   'dist-cloudflare',
   'build',
+  'cmake-build-debug',
+  'cmake-build-release',
+  'cmake-build-relwithdebinfo',
+  'cmake-build-minsizerel',
   'out',
   'coverage',
   '.wrangler',
@@ -35,7 +39,14 @@ const ALWAYS_IGNORED_DIRS = new Set([
   '.mvn',
 ]);
 
-const MAX_FILE_SIZE_BYTES = 1_500_000; // Skip huge generated bundles > 1.5MB
+const MAX_FILE_SIZE_BYTES = 1_500_000; // Skip UTF-8 text parsing on huge bundles/blobs > 1.5MB
+
+const BINARY_RESOURCE_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|avif|glb|ply|stl|obj|fbx|usdc|usd|spv|onnx|pt|pth|safetensors|bin|dat|p12|pfx|der|woff2?|ttf|otf|eot|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|so|dll|dylib|a|lib|o|obj|exe|wasm|mp4|webm|mov|avi|mkv|mp3|wav|ogg|flac|h264|h265|hevc)$/i;
+
+export function isBinaryResourcePath(relPath: string): boolean {
+  return BINARY_RESOURCE_EXT_RE.test(relPath);
+}
 
 export function normalizeWorkspaceRoots(rootPaths: string[]): WorkspaceRoot[] {
   const seen = new Set<string>();
@@ -134,7 +145,7 @@ async function walkDirectory(
     } catch {
       continue;
     }
-    if (stat.size > MAX_FILE_SIZE_BYTES) continue;
+    const isBinary = isBinaryResourcePath(relPath) || stat.size > MAX_FILE_SIZE_BYTES;
 
     let cachedContent: string | undefined;
     out.push({
@@ -143,8 +154,13 @@ async function walkDirectory(
       repoRoot: root.path,
       relPath,
       absPath,
+      sizeBytes: stat.size,
+      isBinary,
       contentHash: `${stat.size}:${Math.trunc(stat.mtimeMs)}`,
       readText: async () => {
+        if (isBinary) {
+          return '';
+        }
         if (cachedContent === undefined) {
           cachedContent = await fs.readFile(absPath, 'utf8');
         }

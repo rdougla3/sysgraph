@@ -169,6 +169,25 @@ export function openSourceFileInEditor(
   }
 }
 
+export function resolveStandaloneBrowserUrl(): string | null {
+  if (typeof window === 'undefined' || !getVsCodeApi()) return null;
+  const base = window.__SYSGRAPH_CONFIG__?.apiBaseUrl?.replace(/\/+$/, '');
+  const token = window.__SYSGRAPH_CONFIG__?.token;
+  if (!base) return null;
+  return token ? `${base}/?token=${encodeURIComponent(token)}` : `${base}/`;
+}
+
+export function openExternalUrl(url: string): void {
+  const vscode = getVsCodeApi();
+  if (vscode) {
+    vscode.postMessage({ type: 'open_external', url });
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
 export function subscribeHostMessages(
   handler: (msg: HostToWebviewMessage) => void,
 ): () => void {

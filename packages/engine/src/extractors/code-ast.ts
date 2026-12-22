@@ -14,13 +14,17 @@ import {
   type ExtractionResult,
   type Extractor,
   type FileDiDescriptor,
+  type FileWireDescriptor,
   type OutboundHttpCall,
   type ProxyRouteRule,
   type RawDiInjection,
   type RawDiProducer,
   type RawDiTypeDecl,
   type ServiceRoutingMetadata,
+  type SocketTransportProtocol,
+  type SocketWrapperDecl,
   type VirtualFile,
+  type WireCodecDecl,
 } from '../types.js';
 import {
   computeCommonJavaBasePackages,
@@ -28,8 +32,16 @@ import {
   resolveFileServiceAndGroup,
   resolveOwningServiceId,
   resolvePropertyPlaceholderValue,
+  type RepoTopology,
   type WorkspacePackageInfo,
 } from './build-topology.js';
+import {
+  analyzeCppAst,
+  isCppHeaderPath,
+  looksLikeStaticResourceRef,
+  resolveCppIncludesForFile,
+  type CppIncludeDirective,
+} from './cpp-ast.js';
 import { extractPythonDiFromAst, extractTsJsDiFromAst } from './di-ast.js';
 import {
   extractPythonHttpFromAst,
@@ -43,15 +55,21 @@ import {
   type RawHttpRoute,
 } from './java-ast.js';
 
-const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|java)$/;
+const CODE_EXT_RE =
+  /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|java|c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|cu|cuh)$/;
 const TEST_OR_DECL_RE =
   /(?:\.d\.ts$|\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs)$|(?:^|\/)(?:tests?|__tests__|e2e|fixtures)\/|(?:^|\/)src\/test\/|(?:Test|Tests)\.java$)/;
 
-type GrammarName = 'typescript' | 'tsx' | 'javascript' | 'python' | 'java';
+const NON_STATIC_RESOURCE_META_RE =
+  /(?:^|\/)(?:CMakeLists\.txt|Makefile|package\.json|package-lock\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|tsconfig(?:\.[a-zA-Z0-9_-]+)?\.json|angular\.json|pom\.xml|build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|gradle\.properties|pyproject\.toml|requirements[^/]*\.txt|Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|Dockerfile[^/]*|docker-compose[^/]*\.ya?ml|compose\.ya?ml|wrangler\.(?:toml|jsonc?)|\.sysgraph\.ya?ml|\.gitignore|\.gitattributes|LICENSE[^/]*|README[^/]*|CHANGELOG[^/]*)$/i;
+
+type GrammarName = 'typescript' | 'tsx' | 'javascript' | 'python' | 'java' | 'cpp';
 
 interface CachedAstSummary {
   grammarName: GrammarName;
   imports: string[];
+  cppIncludes?: CppIncludeDirective[];
+  cppNamespace?: string;
   exportedClasses: string[];
   isEntrypoint: boolean;
   entrypointKind?: string;
@@ -66,6 +84,13 @@ interface CachedAstSummary {
   diTypes: RawDiTypeDecl[];
   diProducers: RawDiProducer[];
   diInjections: RawDiInjection[];
+  declaredCodecs?: WireCodecDecl[];
+  declaredSocketWrappers?: SocketWrapperDecl[];
+  socketProtocols?: SocketTransportProtocol[];
+  directSocketTxTypes?: string[];
+  directSocketRxTypes?: string[];
+  calledFunctions?: string[];
+  resourceLiterals: string[];
 }
 
 interface TsPathAlias {
@@ -93,7 +118,7 @@ async function loadGrammars(): Promise<Map<GrammarName, Parser.Language>> {
 
       const grammarDir = bundledWasmsDir ?? resolveNodeModulesWasmsOutDir();
       const map = new Map<GrammarName, Parser.Language>();
-      for (const name of ['typescript', 'tsx', 'javascript', 'python', 'java'] as const) {
+      for (const name of ['typescript', 'tsx', 'javascript', 'python', 'java', 'cpp'] as const) {
         const wasmPath = path.join(grammarDir, `tree-sitter-${name}.wasm`);
         const lang = await Parser.Language.load(wasmPath);
         map.set(name, lang);
@@ -116,7 +141,8 @@ function resolveWasmsDir(): string | null {
     const candidate = path.join(here, 'wasms');
     if (
       fs.existsSync(path.join(candidate, 'tree-sitter-typescript.wasm')) &&
-      fs.existsSync(path.join(candidate, 'tree-sitter-java.wasm'))
+      fs.existsSync(path.join(candidate, 'tree-sitter-java.wasm')) &&
+      fs.existsSync(path.join(candidate, 'tree-sitter-cpp.wasm'))
     ) {
       return candidate;
     }
@@ -146,6 +172,7 @@ function grammarForFile(relPath: string): GrammarName | null {
   }
   if (relPath.endsWith('.py')) return 'python';
   if (relPath.endsWith('.java')) return 'java';
+  if (/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|cu|cuh)$/i.test(relPath)) return 'cpp';
   return null;
 }
 
@@ -163,6 +190,7 @@ export class CodeAstExtractor implements Extractor {
     const serviceRoutingMetadata: ServiceRoutingMetadata[] = [];
     const proxyRouteRules: ProxyRouteRule[] = [];
     const fileDiDescriptors: FileDiDescriptor[] = [];
+    const fileWireDescriptors: FileWireDescriptor[] = [];
 
     for (const root of ctx.roots) {
       const repoFiles = ctx.filesByRepo.get(root.id) ?? [];
@@ -297,13 +325,20 @@ export class CodeAstExtractor implements Extractor {
             ? 'python-file'
             : grammarName === 'java'
               ? 'java-file'
-              : 'ts-js-file';
+              : grammarName === 'cpp'
+                ? isCppHeaderPath(file.relPath)
+                  ? 'cpp-header'
+                  : 'cpp-file'
+                : 'ts-js-file';
         const langTag =
           grammarName === 'python'
             ? 'python'
             : grammarName === 'java'
               ? 'java'
-              : 'typescript';
+              : grammarName === 'cpp'
+                ? 'cpp'
+                : 'typescript';
+        const socketTags = (ast.socketProtocols ?? []).map((p) => `${p.toLowerCase()}-socket`);
 
         nodes.set(
           fileNodeId,
@@ -328,13 +363,19 @@ export class CodeAstExtractor implements Extractor {
               langTag,
               ...(ast.isEntrypoint ? ['entrypoint'] : []),
               ...(ast.exposedRoutes.length > 0 ? ['http-endpoint'] : []),
+              ...socketTags,
             ],
             metadata: {
               relPath: file.relPath,
               javaPackage: ast.javaPackage,
+              cppNamespace: ast.cppNamespace,
               importCount: ast.imports.length,
               exportedClasses: ast.exportedClasses,
               exposedRouteCount: ast.exposedRoutes.length || undefined,
+              socketProtocols:
+                ast.socketProtocols && ast.socketProtocols.length > 0
+                  ? ast.socketProtocols
+                  : undefined,
             },
           }),
         );
@@ -408,11 +449,31 @@ export class CodeAstExtractor implements Extractor {
         });
       }
 
-      // 5. Resolve deterministic file -> file import edges across TS/JS, Python, and Java + emit DI descriptors
+      // 5. Resolve deterministic file -> file import edges across TS/JS, Python, Java & C/C++ + emit DI/Wire descriptors
+      const unresolvedResourceSpecsByFile = new Map<string, string[]>();
+
       for (const { file, fileNodeId, parentServiceId, parentGroupId, ast } of parsedPerFile.values()) {
         const resolvedImportFileIds: string[] = [];
+        const unresolvedSpecs: string[] = [...ast.resourceLiterals];
 
-        if (ast.grammarName === 'java') {
+        if (ast.grammarName === 'cpp') {
+          const cppTargets = resolveCppIncludesForFile({
+            importerRelPath: file.relPath,
+            includes: ast.cppIncludes ?? [],
+            knownCodeFiles: parsedPerFile,
+            cmake: topology.cmake,
+          });
+          for (const targetRelPath of cppTargets) {
+            const targetInfo = parsedPerFile.get(targetRelPath);
+            if (!targetInfo || targetInfo.fileNodeId === fileNodeId) continue;
+            resolvedImportFileIds.push(targetInfo.fileNodeId);
+            addEdge(edges, {
+              from: fileNodeId,
+              to: targetInfo.fileNodeId,
+              kind: 'imports',
+            });
+          }
+        } else if (ast.grammarName === 'java') {
           const javaTargets = resolveJavaImportsForFile({
             importerRelPath: file.relPath,
             ast: {
@@ -446,7 +507,13 @@ export class CodeAstExtractor implements Extractor {
                   tsAliases,
                 );
 
-            if (!targetRelPath || targetRelPath === file.relPath) continue;
+            if (!targetRelPath) {
+              if (!isPy && looksLikeStaticResourceRef(rawSpec)) {
+                unresolvedSpecs.push(rawSpec);
+              }
+              continue;
+            }
+            if (targetRelPath === file.relPath) continue;
             const targetInfo = parsedPerFile.get(targetRelPath);
             if (!targetInfo) continue;
 
@@ -457,6 +524,10 @@ export class CodeAstExtractor implements Extractor {
               kind: 'imports',
             });
           }
+        }
+
+        if (unresolvedSpecs.length > 0) {
+          unresolvedResourceSpecsByFile.set(file.relPath, unresolvedSpecs);
         }
 
         if (
@@ -477,8 +548,11 @@ export class CodeAstExtractor implements Extractor {
                 ? 'java'
                 : ast.grammarName === 'python'
                   ? 'python'
-                  : 'typescript',
+                  : ast.grammarName === 'cpp'
+                    ? 'cpp'
+                    : 'typescript',
             javaPackage: ast.javaPackage,
+            cppNamespace: ast.cppNamespace,
             explicitImports: ast.imports,
             wildcardPackages: ast.javaWildcardPackages ?? [],
             resolvedImportFileIds,
@@ -490,7 +564,49 @@ export class CodeAstExtractor implements Extractor {
             injections: ast.diInjections,
           });
         }
+
+        if (
+          ast.grammarName === 'cpp' &&
+          ((ast.declaredCodecs && ast.declaredCodecs.length > 0) ||
+            (ast.declaredSocketWrappers && ast.declaredSocketWrappers.length > 0) ||
+            (ast.socketProtocols && ast.socketProtocols.length > 0) ||
+            (ast.directSocketTxTypes && ast.directSocketTxTypes.length > 0) ||
+            (ast.directSocketRxTypes && ast.directSocketRxTypes.length > 0) ||
+            (ast.calledFunctions && ast.calledFunctions.length > 0))
+        ) {
+          fileWireDescriptors.push({
+            repoId: root.id,
+            fileNodeId,
+            serviceNodeId: parentServiceId,
+            groupNodeId: parentGroupId,
+            declaredCodecs: ast.declaredCodecs ?? [],
+            declaredSocketWrappers: ast.declaredSocketWrappers ?? [],
+            socketProtocols: ast.socketProtocols ?? [],
+            directSocketTxTypes: ast.directSocketTxTypes ?? [],
+            directSocketRxTypes: ast.directSocketRxTypes ?? [],
+            calledFunctions: ast.calledFunctions ?? [],
+            resolvedImportFileIds,
+            isHeader: isCppHeaderPath(file.relPath),
+          });
+        }
       }
+
+      // 6. C/C++ Header <-> Implementation (.hpp/.h -> .cpp/.cc) pairing so upstream blast-radius reaches .cpp units
+      linkCppHeaderImplementations(parsedPerFile, edges);
+
+      // 7. Reference-driven unified `static-resource` materialization (shaders, certs/CA bundles, images, 3D meshes, etc.)
+      materializeReferencedStaticResources({
+        repoId: root.id,
+        repoFiles,
+        parsedPerFile,
+        unresolvedResourceSpecsByFile,
+        commonJavaBasePkgByContainer,
+        fileCountByModuleDir,
+        topology,
+        fileNodeByRelPath,
+        nodes,
+        edges,
+      });
     }
 
     return {
@@ -503,6 +619,7 @@ export class CodeAstExtractor implements Extractor {
       serviceRoutingMetadata,
       proxyRouteRules,
       fileDiDescriptors,
+      fileWireDescriptors,
     };
   }
 }
@@ -552,8 +669,39 @@ function parseFileWithTreeSitter(
   parser.setLanguage(language);
   const tree = parser.parse(source);
 
+  if (grammarName === 'cpp') {
+    const cppRes = analyzeCppAst(tree.rootNode);
+    tree.delete();
+    parser.delete();
+    return {
+      grammarName,
+      imports: cppRes.includes.map((i) => i.specifier),
+      cppIncludes: cppRes.includes,
+      cppNamespace: cppRes.cppNamespace,
+      exportedClasses: cppRes.exportedClasses,
+      isEntrypoint: cppRes.isEntrypoint,
+      entrypointKind: cppRes.entrypointKind,
+      exposedRoutes: [],
+      outboundCalls: [],
+      isDiProvider: cppRes.isDiProvider,
+      isDiConsumer: cppRes.isDiConsumer,
+      definedStereotypes: [],
+      diTypes: cppRes.diTypes,
+      diProducers: cppRes.diProducers,
+      diInjections: cppRes.diInjections,
+      declaredCodecs: cppRes.declaredCodecs,
+      declaredSocketWrappers: cppRes.declaredSocketWrappers,
+      socketProtocols: cppRes.socketProtocols,
+      directSocketTxTypes: cppRes.directSocketTxTypes,
+      directSocketRxTypes: cppRes.directSocketRxTypes,
+      calledFunctions: cppRes.calledFunctions,
+      resourceLiterals: cppRes.resourceLiterals,
+    };
+  }
+
   if (grammarName === 'java') {
     const javaRes = analyzeJavaAst(tree.rootNode);
+    const resourceLiterals = collectGenericAstResourceLiterals(tree.rootNode);
     tree.delete();
     parser.delete();
     return {
@@ -573,6 +721,7 @@ function parseFileWithTreeSitter(
       diTypes: javaRes.diTypes,
       diProducers: javaRes.diProducers,
       diInjections: javaRes.diInjections,
+      resourceLiterals,
     };
   }
 
@@ -612,6 +761,7 @@ function parseFileWithTreeSitter(
     diSummary = extractTsJsDiFromAst(tree.rootNode);
   }
 
+  const resourceLiterals = collectGenericAstResourceLiterals(tree.rootNode);
   tree.delete();
   parser.delete();
 
@@ -629,6 +779,7 @@ function parseFileWithTreeSitter(
     diTypes: diSummary.diTypes,
     diProducers: diSummary.diProducers,
     diInjections: diSummary.diInjections,
+    resourceLiterals,
   };
 }
 
@@ -856,5 +1007,327 @@ function addEdge(
   const id = `edge:${input.from}->${input.to}:${input.kind}`;
   if (!edges.has(id)) {
     edges.set(id, GraphEdgeSchema.parse({ id, ...input }));
+  }
+}
+
+function collectGenericAstResourceLiterals(root: Parser.SyntaxNode): string[] {
+  const found = new Set<string>();
+  const stack: Parser.SyntaxNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const t = node.type;
+    if (t === 'string' || t === 'string_literal') {
+      const cleaned = stripQuotes(node.text.trim());
+      if (cleaned && !cleaned.includes('${') && looksLikeStaticResourceRef(cleaned)) {
+        found.add(cleaned);
+      }
+      continue;
+    }
+    if (t === 'string_fragment' || t === 'string_content') {
+      const cleaned = node.text.trim();
+      if (cleaned && looksLikeStaticResourceRef(cleaned)) {
+        found.add(cleaned);
+      }
+      continue;
+    }
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const c = node.namedChild(i);
+      if (c) stack.push(c);
+    }
+  }
+  return Array.from(found);
+}
+
+function fileStem(relPath: string): string {
+  const base = path.posix.basename(relPath);
+  const dot = base.indexOf('.');
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function linkCppHeaderImplementations(
+  parsedPerFile: ReadonlyMap<
+    string,
+    {
+      file: VirtualFile;
+      fileNodeId: string;
+      parentServiceId: string;
+      parentGroupId: string;
+      ast: CachedAstSummary;
+    }
+  >,
+  edges: Map<string, GraphEdge>,
+): void {
+  const headersByGroupAndStem = new Map<string, string[]>();
+  for (const info of parsedPerFile.values()) {
+    if (info.ast.grammarName !== 'cpp' || !isCppHeaderPath(info.file.relPath)) continue;
+    const key = `${info.parentGroupId}::${fileStem(info.file.relPath)}`;
+    const list = headersByGroupAndStem.get(key) ?? [];
+    list.push(info.fileNodeId);
+    headersByGroupAndStem.set(key, list);
+  }
+
+  for (const info of parsedPerFile.values()) {
+    if (info.ast.grammarName !== 'cpp' || isCppHeaderPath(info.file.relPath)) continue;
+    const implStem = fileStem(info.file.relPath);
+    const matchedHeaderIds = new Set<string>();
+
+    // 1. Headers directly #included by this .cpp file that share the exact same filename stem
+    for (const e of edges.values()) {
+      if (e.kind === 'imports' && e.from === info.fileNodeId) {
+        for (const cand of parsedPerFile.values()) {
+          if (
+            cand.fileNodeId === e.to &&
+            cand.ast.grammarName === 'cpp' &&
+            isCppHeaderPath(cand.file.relPath) &&
+            fileStem(cand.file.relPath) === implStem
+          ) {
+            matchedHeaderIds.add(cand.fileNodeId);
+          }
+        }
+      }
+    }
+
+    // 2. Same-module header sharing the exact same filename stem
+    const sameGroup = headersByGroupAndStem.get(`${info.parentGroupId}::${implStem}`) ?? [];
+    for (const hid of sameGroup) {
+      matchedHeaderIds.add(hid);
+    }
+
+    for (const hid of matchedHeaderIds) {
+      addEdge(edges, {
+        from: hid,
+        to: info.fileNodeId,
+        kind: 'imports',
+        label: 'implemented by',
+      });
+    }
+  }
+}
+
+function classifyStaticResourceCategory(relPath: string): string {
+  if (/\.(?:vert|frag|comp|geom|tesc|tese|glsl|hlsl|wgsl|spv|metal)$/i.test(relPath)) {
+    return 'shader';
+  }
+  if (/\.(?:pem|crt|cer|ca-bundle|p12|pfx|der|jks|pub)$/i.test(relPath)) {
+    return 'certificate';
+  }
+  if (/\.(?:png|jpe?g|gif|svg|webp|ico|bmp|avif|tiff?)$/i.test(relPath)) {
+    return 'image';
+  }
+  if (/\.(?:glb|gltf|ply|obj|stl|fbx|usd|usda|usdc)$/i.test(relPath)) {
+    return '3d-asset';
+  }
+  if (/\.(?:onnx|pt|pth|safetensors|tflite)$/i.test(relPath)) {
+    return 'model-asset';
+  }
+  return 'data-asset';
+}
+
+function isCandidateStaticResourceFile(
+  file: VirtualFile,
+  parsedPerFile: ReadonlyMap<string, unknown>,
+): boolean {
+  if (parsedPerFile.has(file.relPath)) return false;
+  if (CODE_EXT_RE.test(file.relPath)) return false;
+  if (TEST_OR_DECL_RE.test(file.relPath)) return false;
+  if (NON_STATIC_RESOURCE_META_RE.test(file.relPath)) return false;
+  if (
+    file.relPath.startsWith('.github/') ||
+    file.relPath.startsWith('.vscode/') ||
+    file.relPath.endsWith('.md') ||
+    file.relPath.endsWith('.mdx') ||
+    /(?:^|\/)\.env(?:\.|$)/.test(file.relPath)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function materializeReferencedStaticResources(params: {
+  repoId: string;
+  repoFiles: ReadonlyArray<VirtualFile>;
+  parsedPerFile: ReadonlyMap<
+    string,
+    {
+      file: VirtualFile;
+      fileNodeId: string;
+      parentServiceId: string;
+      parentGroupId: string;
+      ast: CachedAstSummary;
+    }
+  >;
+  unresolvedResourceSpecsByFile: ReadonlyMap<string, string[]>;
+  commonJavaBasePkgByContainer: ReadonlyMap<string, string>;
+  fileCountByModuleDir: ReadonlyMap<string, number>;
+  topology: RepoTopology;
+  fileNodeByRelPath: Map<string, string>;
+  nodes: Map<string, GraphNode>;
+  edges: Map<string, GraphEdge>;
+}): void {
+  const {
+    repoId,
+    repoFiles,
+    parsedPerFile,
+    unresolvedResourceSpecsByFile,
+    commonJavaBasePkgByContainer,
+    fileCountByModuleDir,
+    topology,
+    fileNodeByRelPath,
+    nodes,
+    edges,
+  } = params;
+
+  const candidatesByRel = new Map<string, VirtualFile>();
+  const candidatesByBase = new Map<string, VirtualFile[]>();
+  for (const vf of repoFiles) {
+    if (!isCandidateStaticResourceFile(vf, parsedPerFile)) continue;
+    candidatesByRel.set(vf.relPath, vf);
+    const base = path.posix.basename(vf.relPath);
+    const list = candidatesByBase.get(base) ?? [];
+    list.push(vf);
+    candidatesByBase.set(base, list);
+  }
+
+  if (candidatesByRel.size === 0) return;
+
+  const ensureResourceNode = (resFile: VirtualFile): string => {
+    const existingId = fileNodeByRelPath.get(`${repoId}:${resFile.relPath}`);
+    if (existingId && nodes.has(existingId)) return existingId;
+
+    const { parentGroupId } = resolveFileServiceAndGroup({
+      repoId,
+      file: resFile,
+      commonJavaBasePkgByContainer,
+      fileCountByModuleDir,
+      topology,
+      nodes,
+      edges,
+    });
+
+    const nodeId = `file:${repoId}:${resFile.relPath}`;
+    const category = classifyStaticResourceCategory(resFile.relPath);
+    fileNodeByRelPath.set(`${repoId}:${resFile.relPath}`, nodeId);
+
+    nodes.set(
+      nodeId,
+      GraphNodeSchema.parse({
+        id: nodeId,
+        kind: 'file',
+        subkind: 'static-resource',
+        tier: 3,
+        parentId: parentGroupId,
+        repoId,
+        label: path.posix.basename(resFile.relPath),
+        summary: `Static resource (${category}) — ${resFile.relPath}`,
+        sourceLocation: {
+          filePath: resFile.relPath,
+          absPath: resFile.absPath,
+          repoId,
+        },
+        tags: ['static-resource', category],
+        metadata: {
+          relPath: resFile.relPath,
+          resourceCategory: category,
+          sizeBytes: resFile.sizeBytes,
+        },
+      }),
+    );
+    addEdge(edges, { from: parentGroupId, to: nodeId, kind: 'contains' });
+    return nodeId;
+  };
+
+  const resolveCandidateResource = (
+    rawRef: string,
+    importerRelPath: string,
+  ): VirtualFile | null => {
+    const noQuery = (rawRef.split(/[?#]/)[0] ?? '').replace(/\\/g, '/').trim();
+    if (!noQuery) return null;
+
+    // Try exact reference and stripped compiled-artifact suffix (e.g. `.vert.spv` -> `.vert`)
+    const refVariants = [noQuery];
+    if (noQuery.endsWith('.spv') && noQuery.slice(0, -4).includes('.')) {
+      refVariants.push(noQuery.slice(0, -4));
+    }
+
+    const importerDir = path.posix.dirname(importerRelPath);
+    const normImporterDir = importerDir === '.' ? '' : importerDir;
+
+    for (const variant of refVariants) {
+      // 1. Relative to importer's directory
+      if (!variant.startsWith('/')) {
+        const relJoined = path.posix.normalize(
+          normImporterDir ? `${normImporterDir}/${variant}` : variant,
+        );
+        const directHit = candidatesByRel.get(relJoined);
+        if (directHit) return directHit;
+      }
+
+      // 2. Repo-root relative
+      const rootClean = path.posix.normalize(variant.replace(/^(?:\.\/|\/+)/, ''));
+      const rootHit = candidatesByRel.get(rootClean);
+      if (rootHit) return rootHit;
+
+      // 3. Suffix / basename match scoped to enclosing directory/module first, then unambiguous repo match
+      const base = path.posix.basename(rootClean);
+      const baseHits = (candidatesByBase.get(base) ?? []).filter(
+        (vf) => vf.relPath === rootClean || vf.relPath.endsWith(`/${rootClean}`),
+      );
+      if (baseHits.length === 1) {
+        return baseHits[0]!;
+      }
+      if (baseHits.length > 1 && normImporterDir) {
+        const inSubtree = baseHits.filter((vf) => vf.relPath.startsWith(`${normImporterDir}/`));
+        if (inSubtree.length === 1) return inSubtree[0]!;
+      }
+    }
+
+    return null;
+  };
+
+  const referencedResourceIds = new Set<string>();
+
+  // 1. Link code files -> referenced static resources
+  for (const [importerRelPath, specs] of unresolvedResourceSpecsByFile.entries()) {
+    const importerInfo = parsedPerFile.get(importerRelPath);
+    if (!importerInfo) continue;
+
+    for (const spec of specs) {
+      const targetVf = resolveCandidateResource(spec, importerRelPath);
+      if (!targetVf) continue;
+      const resNodeId = ensureResourceNode(targetVf);
+      referencedResourceIds.add(resNodeId);
+      addEdge(edges, {
+        from: importerInfo.fileNodeId,
+        to: resNodeId,
+        kind: 'imports',
+        label: 'resource',
+      });
+    }
+  }
+
+  // 2. Materialize CMake custom-command / target static resources if not already wired by code literals
+  if (topology.cmake) {
+    for (const tgt of topology.cmake.targetsByName.values()) {
+      for (const resRel of tgt.customResourceRelPaths) {
+        const targetVf = candidatesByRel.get(resRel);
+        if (!targetVf) continue;
+        const resNodeId = ensureResourceNode(targetVf);
+        if (!referencedResourceIds.has(resNodeId)) {
+          // Connect primary code file in target (if single/clear) or CMake target node itself
+          const firstTargetCodeFile = tgt.explicitSourceRelPaths
+            .map((s) => parsedPerFile.get(s))
+            .find(Boolean);
+          if (firstTargetCodeFile) {
+            addEdge(edges, {
+              from: firstTargetCodeFile.fileNodeId,
+              to: resNodeId,
+              kind: 'imports',
+              label: 'resource',
+            });
+          }
+          referencedResourceIds.add(resNodeId);
+        }
+      }
+    }
   }
 }

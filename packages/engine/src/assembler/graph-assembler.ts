@@ -23,6 +23,7 @@ import {
   type ExtractionContext,
   type Extractor,
   type FileDiDescriptor,
+  type FileWireDescriptor,
   type OutboundHttpCall,
   type ProxyRouteRule,
   type ServiceEntrypointLink,
@@ -32,6 +33,7 @@ import {
 } from '../types.js';
 import { linkDependencyInjection } from './di-linker.js';
 import { linkHttpCallsToRoutes } from './http-linker.js';
+import { linkWireAndSocketTransports } from './wire-linker.js';
 
 const DEFAULT_EXTRACTORS: Extractor[] = [
   new WranglerExtractor(),
@@ -77,6 +79,7 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
   const serviceRoutingMetadata: ServiceRoutingMetadata[] = [];
   const proxyRouteRules: ProxyRouteRule[] = [];
   const fileDiDescriptors: FileDiDescriptor[] = [];
+  const fileWireDescriptors: FileWireDescriptor[] = [];
 
   for (const extractor of extractors) {
     const res = await extractor.extract(ctx);
@@ -95,6 +98,7 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
     if (res.serviceRoutingMetadata) serviceRoutingMetadata.push(...res.serviceRoutingMetadata);
     if (res.proxyRouteRules) proxyRouteRules.push(...res.proxyRouteRules);
     if (res.fileDiDescriptors) fileDiDescriptors.push(...res.fileDiDescriptors);
+    if (res.fileWireDescriptors) fileWireDescriptors.push(...res.fileWireDescriptors);
   }
 
   // 1. Reconcile inferred Postgres nodes with explicit Docker / Hyperdrive Postgres nodes per repo
@@ -119,6 +123,13 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
   // 3c. Tag DI providers/consumers & resolve @Bean/@Produces/provider factories + interface-to-implementation IoC wiring
   linkDependencyInjection({
     descriptors: fileDiDescriptors,
+    nodes,
+    edges,
+  });
+
+  // 3d. Link POSIX/Asio socket & shared binary wire-struct producers -> consumers
+  linkWireAndSocketTransports({
+    descriptors: fileWireDescriptors,
     nodes,
     edges,
   });
@@ -154,6 +165,7 @@ export async function assembleGraphFromFiles(opts: AssembleOptions): Promise<Sys
     stats: {
       totalNodes: nodeList.length,
       totalEdges: edgeList.length,
+      scannedFiles: opts.files.length,
       byKind,
       diffCounts: { added: 0, modified: 0, removed: 0 },
     },
@@ -579,7 +591,7 @@ function syncHierarchyAndLiftEdges(
     {
       from: string;
       to: string;
-      kind: 'imports' | 'calls' | 'injects';
+      kind: 'imports' | 'calls' | 'injects' | 'routes_to';
       underlyingIds: string[];
       totalWeight: number;
       singleLabel?: string;
@@ -589,13 +601,15 @@ function syncHierarchyAndLiftEdges(
   const recordLiftedPair = (ancFrom: string | null, ancTo: string | null, e: GraphEdge) => {
     if (!ancFrom || !ancTo || ancFrom === ancTo) return;
     if (isAncestorOf(ancFrom, ancTo) || isAncestorOf(ancTo, ancFrom)) return;
+    // Skip lifting an edge that is already natively anchored between these exact containers
+    if (e.from === ancFrom && e.to === ancTo) return;
     const key = `${ancFrom}->${ancTo}:${e.kind}`;
     let bucket = liftedBuckets.get(key);
     if (!bucket) {
       bucket = {
         from: ancFrom,
         to: ancTo,
-        kind: e.kind as 'imports' | 'calls' | 'injects',
+        kind: e.kind as 'imports' | 'calls' | 'injects' | 'routes_to',
         underlyingIds: [],
         totalWeight: 0,
         singleLabel: e.label,
@@ -609,7 +623,14 @@ function syncHierarchyAndLiftEdges(
   };
 
   for (const e of Array.from(edges.values())) {
-    if (e.kind !== 'imports' && e.kind !== 'calls' && e.kind !== 'injects') continue;
+    if (
+      e.kind !== 'imports' &&
+      e.kind !== 'calls' &&
+      e.kind !== 'injects' &&
+      e.kind !== 'routes_to'
+    ) {
+      continue;
+    }
 
     recordLiftedPair(topAncestorOfTier(e.from, 1), topAncestorOfTier(e.to, 1), e);
     recordLiftedPair(topAncestorOfTier(e.from, 2), topAncestorOfTier(e.to, 2), e);
@@ -628,9 +649,13 @@ function syncHierarchyAndLiftEdges(
           ? count === 1 && bucket.underlyingIds.length === 1
             ? bucket.singleLabel ?? 'DI binding'
             : `${count} DI bindings`
-          : count > 1
-            ? `${count} imports`
-            : 'imports';
+          : bucket.kind === 'routes_to'
+            ? count === 1 && bucket.underlyingIds.length === 1
+              ? bucket.singleLabel ?? 'wire stream'
+              : `${count} wire streams`
+            : count > 1
+              ? `${count} imports`
+              : 'imports';
     edges.set(
       id,
       GraphEdgeSchema.parse({

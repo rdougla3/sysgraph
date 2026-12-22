@@ -111,7 +111,10 @@ export function linkDependencyInjection(params: {
   });
 
   // 2. Tag DI providers & consumers on GraphNodes and enrich metadata
+  //    (For C++, defer tagging until contract resolution so plain inheritance/pointer fields
+  //     that don't target workspace pure-virtual contracts never add noisy DI tags.)
   for (const desc of workingDescs) {
+    if (desc.language === 'cpp') continue;
     if (!desc.isDiProvider && !desc.isDiConsumer) continue;
     const existing = nodes.get(desc.fileNodeId);
     if (!existing) continue;
@@ -227,6 +230,18 @@ export function linkDependencyInjection(params: {
         e.desc.language === contextDesc.language,
     );
     if (sameServiceHits.length === 1) return sameServiceHits[0]!;
+
+    // C++ cross-target fallback within the same repository (e.g. executable target -> shared CMake interface library via transitive #include)
+    if (contextDesc.language === 'cpp') {
+      const sameRepoCpp = (typesBySimpleName.get(simpleTypeName) ?? []).filter(
+        (e) => e.desc.repoId === contextDesc.repoId && e.desc.language === 'cpp',
+      );
+      if (sameRepoCpp.length === 1) return sameRepoCpp[0]!;
+      if (sameRepoCpp.length > 1 && contextDesc.cppNamespace) {
+        const sameNs = sameRepoCpp.filter((e) => e.desc.cppNamespace === contextDesc.cppNamespace);
+        if (sameNs.length === 1) return sameNs[0]!;
+      }
+    }
 
     return null;
   };
@@ -358,6 +373,18 @@ export function linkDependencyInjection(params: {
     string,
     { fromFileId: string; toFileId: string; labels: Set<string> }
   >();
+  const verifiedCppProviderTypesByFile = new Map<string, Set<string>>();
+  const verifiedCppInjectedTypesByFile = new Map<string, Set<string>>();
+
+  for (const implList of implementationsByContractKey.values()) {
+    for (const impl of implList) {
+      if (impl.desc.language === 'cpp') {
+        const set = verifiedCppProviderTypesByFile.get(impl.desc.fileNodeId) ?? new Set<string>();
+        set.add(impl.decl.name);
+        verifiedCppProviderTypesByFile.set(impl.desc.fileNodeId, set);
+      }
+    }
+  }
 
   const addDiBinding = (fromFileId: string, toFileId: string, label: string) => {
     if (fromFileId === toFileId) return;
@@ -442,9 +469,48 @@ export function linkDependencyInjection(params: {
             impl.desc.fileNodeId,
             `DI: ${inj.targetType}`,
           );
+          if (consumer.language === 'cpp') {
+            const set =
+              verifiedCppInjectedTypesByFile.get(consumer.fileNodeId) ?? new Set<string>();
+            set.add(inj.targetType);
+            verifiedCppInjectedTypesByFile.set(consumer.fileNodeId, set);
+          }
         }
       }
     }
+  }
+
+  // Apply verified C++ pure-virtual interface provider & consumer tags/metadata cleanly
+  const cppTouchedFiles = new Set<string>([
+    ...verifiedCppProviderTypesByFile.keys(),
+    ...verifiedCppInjectedTypesByFile.keys(),
+  ]);
+  for (const fileId of cppTouchedFiles) {
+    const existing = nodes.get(fileId);
+    if (!existing) continue;
+    const provided = Array.from(verifiedCppProviderTypesByFile.get(fileId) ?? []);
+    const injected = Array.from(verifiedCppInjectedTypesByFile.get(fileId) ?? []);
+    const nextTags = new Set(existing.tags);
+    const extraMeta: Record<string, unknown> = {};
+    if (provided.length > 0) {
+      nextTags.add('di-provider');
+      extraMeta.diProvidedTypes = provided;
+    }
+    if (injected.length > 0) {
+      nextTags.add('di-consumer');
+      extraMeta.diInjectedTypes = injected;
+    }
+    nodes.set(
+      fileId,
+      GraphNodeSchema.parse({
+        ...existing,
+        tags: Array.from(nextTags),
+        metadata: {
+          ...existing.metadata,
+          ...extraMeta,
+        },
+      }),
+    );
   }
 
   // 7. Emit canonical `kind: 'injects'` edges into the graph

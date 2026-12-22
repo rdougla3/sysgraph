@@ -10,10 +10,16 @@ import {
 import {
   DaemonSocketClient,
   copyTextToClipboard,
+  openExternalUrl,
   openSourceFileInEditor,
+  resolveStandaloneBrowserUrl,
   resolveWsUrl,
   subscribeHostMessages,
 } from './bridge.js';
+import {
+  CanvasNoticeBanner,
+  type CanvasNoticeKind,
+} from './components/CanvasNoticeBanner.js';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu.js';
 import { GlassLabPanel } from './components/GlassLabPanel.js';
 import { HighlightBanner } from './components/HighlightBanner.js';
@@ -75,6 +81,8 @@ export function App() {
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState('');
   const [hudTensionHint, setHudTensionHint] = useState<string | null>(null);
   const [isLayingOut, setIsLayingOut] = useState(false);
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const standaloneBrowserUrl = useMemo(() => resolveStandaloneBrowserUrl(), []);
 
   const [glassSettings, setGlassSettings] = useState<LiquidGlassSettings>(
     DEFAULT_LIQUID_GLASS_SETTINGS,
@@ -461,6 +469,15 @@ export function App() {
     [graph, blastRadiusRootId],
   );
 
+  const activeCanvasNotice: CanvasNoticeKind | null = useMemo(() => {
+    if (webglError) return 'webgl_unavailable';
+    if (!graph) return null;
+    if (graph.stats.totalNodes === 0) {
+      return (graph.stats.scannedFiles ?? 0) > 0 ? 'no_parsable_content' : 'empty_workspace';
+    }
+    return null;
+  }, [webglError, graph]);
+
   if (!graph || !projected) {
     return (
       <div
@@ -536,7 +553,17 @@ export function App() {
             onRegisterAnchorResolver={(fn) => {
               anchorResolverRef.current = fn;
             }}
+            onWebGlStatusChange={setWebglError}
           />
+
+          {activeCanvasNotice && (
+            <CanvasNoticeBanner
+              kind={activeCanvasNotice}
+              scannedFiles={graph.stats.scannedFiles ?? 0}
+              standaloneBrowserUrl={standaloneBrowserUrl}
+              onOpenExternalUrl={openExternalUrl}
+            />
+          )}
 
           <GlassLabPanel
             open={glassLabOpen}
@@ -549,31 +576,33 @@ export function App() {
             onClose={() => setGlassLabOpen(false)}
           />
 
-          <div className="sg-zoom-hud">
-            <span>
-              Zoom {viewportZoomPct}% • Tier {projected.effectiveMaxTier}
-            </span>
-            <span>•</span>
-            <span>
-              {projected.nodes.length} / {graph.stats.totalNodes} nodes visible
-            </span>
-            {isLayingOut && (
-              <>
-                <span>•</span>
-                <span style={{ color: 'var(--sg-accent)', fontWeight: 600 }}>
-                  Laying out {projected.nodes.length} nodes...
-                </span>
-              </>
-            )}
-            {hudTensionHint && (
-              <>
-                <span>•</span>
-                <span style={{ color: 'var(--sg-accent)', fontWeight: 600 }}>
-                  {hudTensionHint}
-                </span>
-              </>
-            )}
-          </div>
+          {!webglError && (
+            <div className="sg-zoom-hud">
+              <span>
+                Zoom {viewportZoomPct}% • Tier {projected.effectiveMaxTier}
+              </span>
+              <span>•</span>
+              <span>
+                {projected.nodes.length} / {graph.stats.totalNodes} nodes visible
+              </span>
+              {isLayingOut && (
+                <>
+                  <span>•</span>
+                  <span style={{ color: 'var(--sg-accent)', fontWeight: 600 }}>
+                    Laying out {projected.nodes.length} nodes...
+                  </span>
+                </>
+              )}
+              {hudTensionHint && (
+                <>
+                  <span>•</span>
+                  <span style={{ color: 'var(--sg-accent)', fontWeight: 600 }}>
+                    {hudTensionHint}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <InspectorDrawer

@@ -419,6 +419,10 @@ function projectEdgesToVisibleAncestors(
         if (!existing.label || existing.label !== edge.label) {
           existing.label = `${existing.weight} DI bindings`;
         }
+      } else if (existing.kind === 'routes_to' && existing.weight > 1) {
+        if (!existing.label || existing.label !== edge.label) {
+          existing.label = `${existing.weight} wire streams`;
+        }
       }
     }
   }

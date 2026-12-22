@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Minus, Plus, Scan } from 'lucide-react';
 import type { ActiveHighlight } from '@sysgraph/schema';
 import type { SceneLayoutResult, Viewport } from '../layout/elkLayout.js';
@@ -43,6 +43,7 @@ export interface WebGlCanvasViewProps {
   onRegisterAnchorResolver?: (
     fn: (nodeId: string, type: 'split' | 'absorb') => FocalTransitionAnchor | null,
   ) => void;
+  onWebGlStatusChange?: (errorMessage: string | null) => void;
 }
 
 function detectDarkMode(): boolean {
@@ -70,10 +71,12 @@ export function WebGlCanvasView({
   onSaveTopLevelPosition,
   onTelemetryChange,
   onRegisterAnchorResolver,
+  onWebGlStatusChange,
 }: WebGlCanvasViewProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
 
   const rendererRef = useRef<WebGlLiquidGlassRenderer | null>(null);
   const animatorRef = useRef<WebGlSceneAnimator | null>(null);
@@ -117,7 +120,19 @@ export function WebGlCanvasView({
     const wrap = wrapRef.current;
     if (!canvas || !wrap) return;
 
-    const renderer = new WebGlLiquidGlassRenderer(canvas);
+    let renderer: WebGlLiquidGlassRenderer;
+    try {
+      renderer = new WebGlLiquidGlassRenderer(canvas);
+    } catch (err) {
+      setWebglUnavailable(true);
+      onWebGlStatusChange?.(
+        err instanceof Error ? err.message : 'WebGL2 context initialization failed.',
+      );
+      return;
+    }
+
+    setWebglUnavailable(false);
+    onWebGlStatusChange?.(null);
     renderer.setTheme(detectDarkMode());
     renderer.setGlassSettings(glassSettings);
     rendererRef.current = renderer;
@@ -713,46 +728,50 @@ export function WebGlCanvasView({
       />
 
       {/* Bottom-left Zoom & Fit Controls */}
-      <div className="sg-canvas-controls" role="group" aria-label="Canvas zoom controls">
-        <button
-          type="button"
-          className="sg-canvas-ctrl-btn"
-          aria-label="Zoom in"
-          title="Zoom in"
-          onClick={() => stepZoomButton(1.28)}
-        >
-          <Plus size={14} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="sg-canvas-ctrl-btn"
-          aria-label="Zoom out"
-          title="Zoom out"
-          onClick={() => stepZoomButton(1 / 1.28)}
-        >
-          <Minus size={14} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="sg-canvas-ctrl-btn"
-          aria-label="Fit view"
-          title="Fit view"
-          onClick={handleFitAll}
-        >
-          <Scan size={13} aria-hidden="true" />
-        </button>
-      </div>
+      {!webglUnavailable && (
+        <div className="sg-canvas-controls" role="group" aria-label="Canvas zoom controls">
+          <button
+            type="button"
+            className="sg-canvas-ctrl-btn"
+            aria-label="Zoom in"
+            title="Zoom in"
+            onClick={() => stepZoomButton(1.28)}
+          >
+            <Plus size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="sg-canvas-ctrl-btn"
+            aria-label="Zoom out"
+            title="Zoom out"
+            onClick={() => stepZoomButton(1 / 1.28)}
+          >
+            <Minus size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="sg-canvas-ctrl-btn"
+            aria-label="Fit view"
+            title="Fit view"
+            onClick={handleFitAll}
+          >
+            <Scan size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* Bottom-right Interactive Viewport Minimap */}
-      <canvas
-        ref={minimapRef}
-        width={184}
-        height={124}
-        className="sg-minimap-canvas"
-        role="img"
-        aria-label="Interactive viewport minimap — click or drag to pan"
-        title="Click or drag to pan viewport"
-      />
+      {!webglUnavailable && (
+        <canvas
+          ref={minimapRef}
+          width={184}
+          height={124}
+          className="sg-minimap-canvas"
+          role="img"
+          aria-label="Interactive viewport minimap — click or drag to pan"
+          title="Click or drag to pan viewport"
+        />
+      )}
     </div>
   );
 }

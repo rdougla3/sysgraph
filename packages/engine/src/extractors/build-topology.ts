@@ -8,6 +8,7 @@ import {
   type ServiceRoutingMetadata,
   type VirtualFile,
 } from '../types.js';
+import { discoverCMakeTopology, type DiscoveredCMakeTopology } from './cmake.js';
 
 export interface WorkspacePackageInfo {
   pkgName: string;
@@ -39,6 +40,8 @@ export interface RepoTopology {
   configPropsByServiceId: Map<string, Map<string, string>>;
   serviceRoutingMetadata: ServiceRoutingMetadata[];
   proxyRouteRules: ProxyRouteRule[];
+  /** Parsed CMake targets, transitive include directories, and custom-command static resources */
+  cmake?: DiscoveredCMakeTopology;
 }
 
 export interface ParsedMavenPom {
@@ -596,19 +599,43 @@ export async function discoverRepoTopology(params: {
   }
 
   const defaultServiceId = `service:repo:${repoId}`;
+
+  // -------------------------------------------------------------------------
+  // 2b. CMake `CMakeLists.txt` C/C++ project & multi-target support
+  // -------------------------------------------------------------------------
+  const cmake =
+    (await discoverCMakeTopology({
+      repoId,
+      repoName,
+      repoFiles,
+      fileLookup,
+      defaultServiceId,
+      appServicesByDir,
+      moduleByDir,
+      nodes,
+      edges,
+    })) ?? undefined;
+  if (cmake && nodes.has(defaultServiceId)) {
+    createdExplicitRootCoverage = true;
+  }
+
   const isNpmMonorepo = subPackageJsons.length > 0 || serviceDirNames.size > 0;
 
   // Check if there are any code files NOT covered by already-discovered explicit sub-services
   const hasUncoveredRootCode = repoFiles.some(
     (f) =>
-      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|java)$/.test(f.relPath) &&
-      !isUnderNonRootService(f.relPath, appServicesByDir),
+      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|java|c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl)$/.test(
+        f.relPath,
+      ) &&
+      !isUnderNonRootService(f.relPath, appServicesByDir) &&
+      !cmake?.targetBySourceRelPath.has(f.relPath),
   );
 
   let hasDefaultServicePlaceholder = false;
   if (!nodes.has(defaultServiceId) && (isNpmMonorepo || appServicesByDir.size === 0 || hasUncoveredRootCode)) {
     const rootManifest =
       fileLookup.get('package.json') ??
+      fileLookup.get('CMakeLists.txt') ??
       fileLookup.get('pom.xml') ??
       fileLookup.get('build.gradle') ??
       fileLookup.get('build.gradle.kts') ??
@@ -767,12 +794,13 @@ export async function discoverRepoTopology(params: {
     configPropsByServiceId,
     serviceRoutingMetadata,
     proxyRouteRules,
+    cmake,
   };
 }
 
 /**
  * Resolves the parent Tier 1 Service and Tier 2 Group for any source file in a general,
- * language-aware manner (supporting nested build modules, Java package hierarchies, and Angular/TS features).
+ * language-aware manner (supporting nested build modules, CMake targets, Java package hierarchies, and Angular/TS features).
  */
 export function resolveFileServiceAndGroup(params: {
   repoId: string;
@@ -795,7 +823,16 @@ export function resolveFileServiceAndGroup(params: {
     edges,
   } = params;
 
-  // 1. Check deepest matching Tier 2 build module (`pom.xml` submodule, Gradle subproject, workspace package)
+  // 0. Check explicit CMake target source membership (disambiguates multiple targets in the same directory)
+  const explicitCmakeTgt = topology.cmake?.targetBySourceRelPath.get(file.relPath);
+  if (explicitCmakeTgt) {
+    return {
+      parentServiceId: explicitCmakeTgt.parentServiceId,
+      parentGroupId: explicitCmakeTgt.groupNodeId,
+    };
+  }
+
+  // 1. Check deepest matching Tier 2 build module (`pom.xml` submodule, Gradle subproject, CMake library, workspace package)
   const matchedMod = findDeepestByPrefix(file.relPath, topology.moduleByDir);
   if (matchedMod) {
     // Keep small/medium build modules (<= 14 files, or npm workspace packages) flat inside the Tier 2 module;

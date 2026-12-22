@@ -8,8 +8,13 @@ const STORAGE_KEY = 'sysgraph.savedProjects.v1';
 const PROJECT_MANIFEST_MARKERS = [
   '.sysgraph.yaml',
   '.sysgraph.yml',
+  'CMakeLists.txt',
+  'Makefile',
   'package.json',
   'pnpm-workspace.yaml',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
   'pyproject.toml',
   'wrangler.jsonc',
   'wrangler.json',

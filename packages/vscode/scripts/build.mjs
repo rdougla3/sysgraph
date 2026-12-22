@@ -61,7 +61,7 @@ async function build() {
     path.join(webTreeSitterPkg, 'tree-sitter.wasm'),
     path.join(wasmsOut, 'tree-sitter.wasm'),
   );
-  for (const lang of ['typescript', 'tsx', 'javascript', 'python', 'java']) {
+  for (const lang of ['typescript', 'tsx', 'javascript', 'python', 'java', 'cpp']) {
     await fs.copyFile(
       path.join(treeSitterWasmsPkg, 'out', `tree-sitter-${lang}.wasm`),
       path.join(wasmsOut, `tree-sitter-${lang}.wasm`),
