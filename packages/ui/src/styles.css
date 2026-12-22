@@ -711,3 +711,20 @@ dialog.sg-search-dialog::backdrop {
   gap: 8px;
   margin-top: 2px;
 }
+
+.sg-app[data-tour-step="3"] .sg-breadcrumbs > span:first-child button {
+  background: var(--sg-highlight);
+  color: white;
+  box-shadow: inset 0 0 0 2px white;
+}
+
+.sg-app[data-tour-step] .sg-highlight-steps {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+}
+
+@media (max-width: 560px), (max-height: 380px) {
+  html[data-snapshot] .sg-minimap-canvas { display: none; }
+  html[data-snapshot] .sg-highlight-banner { padding: 5px 8px; gap: 5px; }
+  html[data-snapshot] .sg-highlight-banner > svg { display: none; }
+}

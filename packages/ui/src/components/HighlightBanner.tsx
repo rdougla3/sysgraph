@@ -6,6 +6,7 @@ export interface HighlightBannerProps {
   blastRadiusLabel?: string | null;
   onFocusNode: (nodeId: string) => void;
   onClear: () => void;
+  tour?: { onBack?: () => void; onNext: () => void; last: boolean };
 }
 
 export function HighlightBanner({
@@ -13,6 +14,7 @@ export function HighlightBanner({
   blastRadiusLabel,
   onFocusNode,
   onClear,
+  tour,
 }: HighlightBannerProps) {
   if (!highlight && !blastRadiusLabel) return null;
 
@@ -22,7 +24,7 @@ export function HighlightBanner({
 
       {highlight ? (
         <>
-          <div style={{ fontSize: 12.5, fontWeight: 650 }}>
+          <div aria-live="polite" style={{ fontSize: 12.5, fontWeight: 650 }}>
             {highlight.title}
             {highlight.summary && (
               <span style={{ fontWeight: 400, color: 'var(--sg-text-muted)', marginInlineStart: 8 }}>
@@ -32,6 +34,12 @@ export function HighlightBanner({
           </div>
 
           <div className="sg-highlight-steps">
+            {tour?.onBack && <button className="sg-btn" onClick={tour.onBack}>Back</button>}
+            {tour && (
+              <button className="sg-step-pill" onClick={tour.onNext}>
+                {tour.last ? 'Finish' : 'Next →'}
+              </button>
+            )}
             {highlight.steps.map((step, idx) => (
               <button
                 key={`${step.nodeId}-${idx}`}
@@ -56,10 +64,10 @@ export function HighlightBanner({
         type="button"
         className="sg-btn"
         onClick={onClear}
-        aria-label="Clear spotlight highlight"
+        aria-label={tour ? 'Dismiss tour' : 'Clear spotlight highlight'}
       >
         <X size={13} aria-hidden="true" />
-        Clear
+        {tour ? 'Dismiss' : 'Clear'}
       </button>
     </div>
   );

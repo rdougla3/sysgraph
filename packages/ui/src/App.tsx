@@ -47,7 +47,7 @@ import {
   type LayoutTransitionRequest,
 } from './webgl/WebGlCanvasView.js';
 
-export function App() {
+export function App({ snapshot, showTour }: { snapshot?: SystemGraph; showTour?: boolean }) {
   const socketRef = useRef<DaemonSocketClient | null>(null);
   const elkClientRef = useRef<ElkWorkerClient | null>(null);
   const layoutSeqRef = useRef<number>(0);
@@ -58,12 +58,14 @@ export function App() {
     ((nodeId: string, type: 'split' | 'absorb') => FocalTransitionAnchor | null) | null
   >(null);
 
-  const [graph, setGraph] = useState<SystemGraph | null>(null);
+  const [graph, setGraph] = useState<SystemGraph | null>(snapshot ?? null);
   const [connected, setConnected] = useState(false);
   const [highlight, setHighlight] = useState<ActiveHighlight | null>(null);
 
   // Unified single source of truth for which containers are currently divided
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() =>
+    snapshot ? computePresetExpandedIds(snapshot, 1, null) : new Set(),
+  );
   const expandedIdsRef = useRef<Set<string>>(expandedIds);
   expandedIdsRef.current = expandedIds;
 
@@ -143,6 +145,7 @@ export function App() {
 
   // Connect to SysGraph Daemon over WebSocket
   useEffect(() => {
+    if (snapshot) return;
     const wsUrl = resolveWsUrl();
     if (!wsUrl) return;
 
@@ -180,7 +183,7 @@ export function App() {
       client.disconnect();
       socketRef.current = null;
     };
-  }, [focusAndRevealNode]);
+  }, [focusAndRevealNode, snapshot]);
 
   // Listen for VS Code host "Reveal Active File in Graph" messages
   useEffect(() => {
@@ -227,6 +230,43 @@ export function App() {
     return deriveToolbarTierSummary(graph, expandedIds, drillRootId);
   }, [graph, expandedIds, drillRootId]);
 
+  // Derive the spotlight from the real canvas state so gestures and tour buttons
+  // follow the same path, including scrolling back out of a split.
+  const [tourOpen, setTourOpen] = useState(!!showTour);
+  const tour = useMemo(() => {
+    if (!tourOpen || !snapshot || blastRadiusRootId) return null;
+    const root = snapshot.nodes.find(n => n.id.startsWith('service:repo:'));
+    if (!root) return null;
+    // Prefer a module with enough files to illustrate drill-down at a readable scale.
+    const modules = snapshot.nodes.filter(n => n.parentId === root.id && childrenCountByNode.has(n.id));
+    const child = modules.find(n => {
+      const count = childrenCountByNode.get(n.id) ?? 0;
+      return count >= 4 && count <= 10;
+    }) ?? modules[0];
+    if (!child) return null;
+    const step = drillRootId ? 3 : expandedIds.has(root.id) ? 2 : 1;
+    const target = step === 1 ? root : child;
+    const spotlight: ActiveHighlight = {
+      id: 'snapshot-tour',
+      createdAt: snapshot.generatedAt,
+      title: step === 1 ? '1/3 · Focal mitosis' : step === 2 ? '2/3 · Drill down' : '3/3 · Breadcrumbs',
+      summary: step === 1
+        ? `Hover over ${root.label} and scroll in to split it into modules. Scroll out to merge them.`
+        : step === 2
+          ? `Double-click ${child.label} to explore its contents.`
+          : `Choose ${snapshot.systemName} at the top left to return to the full graph.`,
+      nodeIds: drillRootId ? [drillRootId] : [target.id],
+      edgeIds: [],
+      steps: [],
+    };
+    return { step, root, child, spotlight };
+  }, [tourOpen, snapshot, blastRadiusRootId, childrenCountByNode, drillRootId, expandedIds]);
+
+  const tourFocus = tour && tour.step < 3 ? tour.spotlight.nodeIds[0] : null;
+  useEffect(() => {
+    if (tourFocus) pendingFitTargetId.current = tourFocus;
+  }, [tourFocus]);
+
   // Structural layout signature
   const layoutSignature = useMemo(() => {
     if (!projected) return '';
@@ -269,7 +309,7 @@ export function App() {
     );
     // Intentionally keyed to structural layoutSignature so selection clicks don't re-run ELK
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layoutSignature, graph]);
+  }, [layoutSignature, graph, tourFocus]);
 
   const handleTelemetryChange = useCallback((zoom: number, hint: string | null) => {
     const pct = Math.round(zoom * 100);
@@ -494,15 +534,39 @@ export function App() {
     );
   }
 
+  function returnToOverview() {
+    setTourOpen(false);
+    handleDrillDown(null);
+    handleSelectPresetTier(1);
+  }
+
+  const tourControls = tour && {
+    last: tour.step === 3,
+    onBack: tour.step === 1 ? undefined : () => {
+      handleDrillDown(null);
+      setExpandedIds(tour.step === 2
+        ? computePresetExpandedIds(graph, 1, null)
+        : new Set([tour.root.id]));
+    },
+    onNext: () => {
+      if (tour.step === 1) handleToggleExpandInPlace(tour.root.id);
+      else if (tour.step === 2) handleDrillDown(tour.child.id);
+      else returnToOverview();
+    },
+  };
+
   return (
-    <div className="sg-app">
+    <div className="sg-app" data-tour-step={tour?.step}>
       <p role="status" className="sr-only">
         {liveStatusAnnouncement}
       </p>
 
       <TopToolbar
         breadcrumbs={projected.breadcrumbs}
-        onSelectBreadcrumb={handleDrillDown}
+        onSelectBreadcrumb={id => {
+          if (tour?.step === 3 && !id) returnToOverview();
+          else handleDrillDown(id);
+        }}
         baseTier={toolbarSummary.baseTier}
         focalSplitCount={toolbarSummary.focalSplitCount}
         onSelectPresetTier={handleSelectPresetTier}
@@ -511,6 +575,7 @@ export function App() {
         changedOnly={changedOnly}
         onToggleChangedOnly={() => setChangedOnly((v) => !v)}
         diffCounts={graph.stats.diffCounts}
+        readOnly={!!snapshot}
         connected={connected}
         glassLabOpen={glassLabOpen}
         onToggleGlassLab={() => setGlassLabOpen((v) => !v)}
@@ -519,12 +584,14 @@ export function App() {
       />
 
       <HighlightBanner
-        highlight={highlight}
+        tour={tourControls ?? undefined}
+        highlight={tour?.spotlight ?? highlight}
         blastRadiusLabel={blastRadiusLabel}
         onFocusNode={(nodeId) =>
           focusAndRevealNode({ nodeId, timestamp: Date.now() }, graph)
         }
         onClear={() => {
+          if (tour) returnToOverview();
           if (highlight) socketRef.current?.send({ type: 'clear_highlights' });
           setHighlight(null);
           setBlastRadiusRootId(null);
@@ -536,7 +603,7 @@ export function App() {
           <WebGlCanvasView
             transitionRequest={transitionRequest}
             selectedNodeId={selectedNodeId}
-            highlight={highlight}
+            highlight={tour?.step === 3 ? null : tour?.spotlight ?? highlight}
             glassSettings={glassSettings}
             childrenCountByNode={childrenCountByNode}
             expandedIds={expandedIds}
@@ -607,7 +674,7 @@ export function App() {
 
         <InspectorDrawer
           graph={graph}
-          node={selectedNode}
+          node={tour ? null : selectedNode}
           hasChildren={
             selectedNode ? (childrenCountByNode.get(selectedNode.id) ?? 0) > 0 : false
           }
