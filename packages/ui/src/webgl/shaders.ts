@@ -371,7 +371,7 @@ layout(location = 0) in vec2 a_stripParam; // x = t in [0..1], y = side in {-1, 
 layout(location = 1) in vec4 a_p0p1;       // p0.xy, p1.xy (world coords)
 layout(location = 2) in vec4 a_p2p3;       // p2.xy, p3.xy (world coords)
 layout(location = 3) in vec4 a_color;      // rgba
-layout(location = 4) in vec3 a_style;      // x=widthPx, y=dashMode (0=solid, 1=dashed, 2=animatedFlow), z=unused
+layout(location = 4) in vec3 a_style;      // x=widthPx, y=dashMode (0=solid, 1=dashed, 2=animatedFlow), z=packed(arcOffsetPx*4 + capMask)
 
 uniform vec2 u_cssSize;
 uniform vec3 u_viewport;
@@ -379,8 +379,10 @@ uniform vec3 u_viewport;
 out float v_sidePx;
 out float v_halfWidthPx;
 out float v_arcPx;
+out float v_localArcPx;
 out float v_totalArcPx;
 out float v_dashMode;
+out float v_capMask;
 out vec4 v_color;
 
 void main() {
@@ -417,11 +419,19 @@ void main() {
   gl_Position = vec4(ndc, 0.0, 1.0);
 
   float chordPx = length(p3 - p0);
+  float polyPx = length(p1 - p0) + length(p2 - p1) + length(p3 - p2);
+  float segArcPx = 0.5 * (chordPx + polyPx);
+  float meta = max(a_style.z, 0.0);
+  float capMask = mod(meta, 4.0);
+  float arcOffsetPx = floor(meta * 0.25);
+
   v_sidePx = side * ext;
   v_halfWidthPx = halfW;
-  v_arcPx = t * chordPx;
-  v_totalArcPx = chordPx;
+  v_localArcPx = t * segArcPx;
+  v_arcPx = arcOffsetPx + v_localArcPx;
+  v_totalArcPx = segArcPx;
   v_dashMode = a_style.y;
+  v_capMask = capMask;
   v_color = a_color;
 }
 `;
@@ -434,8 +444,10 @@ uniform float u_timeSec;
 in float v_sidePx;
 in float v_halfWidthPx;
 in float v_arcPx;
+in float v_localArcPx;
 in float v_totalArcPx;
 in float v_dashMode;
+in float v_capMask;
 in vec4 v_color;
 
 out vec4 fragColor;
@@ -444,7 +456,10 @@ void main() {
   float aa = 1.0 - smoothstep(v_halfWidthPx - 0.65, v_halfWidthPx + 0.85, abs(v_sidePx));
   if (aa <= 0.002) discard;
 
-  float endDistPx = min(v_arcPx, max(v_totalArcPx - v_arcPx, 0.0));
+  int mask = int(v_capMask + 0.5);
+  float startDistPx = (mask & 1) != 0 ? 1e5 : v_localArcPx;
+  float finishDistPx = (mask & 2) != 0 ? 1e5 : max(v_totalArcPx - v_localArcPx, 0.0);
+  float endDistPx = min(startDistPx, finishDistPx);
   float capAA = smoothstep(0.0, min(4.5, max(v_totalArcPx * 0.25, 0.5)), endDistPx);
 
   float dashAlpha = 1.0;

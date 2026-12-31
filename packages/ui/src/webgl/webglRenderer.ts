@@ -1,5 +1,9 @@
 import type { Viewport } from '../layout/elkLayout.js';
 import {
+  planEdgeRoutesAndLabels,
+  type PlannedEdgeRoute,
+} from './edgeRouting.js';
+import {
   DEFAULT_LIQUID_GLASS_SETTINGS,
   type LiquidGlassSettings,
 } from './glassConfig.js';
@@ -636,6 +640,34 @@ export class WebGlLiquidGlassRenderer {
 
     const schedule = buildOpticalSceneSchedule(snapshot, inFrustum);
 
+    const highlightNodeSet = snapshot.highlight ? new Set(snapshot.highlight.nodeIds) : null;
+    const highlightEdgeSet = snapshot.highlight ? new Set(snapshot.highlight.edgeIds) : null;
+    let dimmedEdgeIds: Set<string> | undefined;
+    if (highlightNodeSet) {
+      dimmedEdgeIds = new Set<string>();
+      for (const pe of snapshot.edges) {
+        const isHl = Boolean(
+          highlightEdgeSet &&
+            (pe.underlyingEdgeIds.some((uid) => highlightEdgeSet.has(uid)) ||
+              (highlightNodeSet.has(pe.from) && highlightNodeSet.has(pe.to))),
+        );
+        if (!isHl && !snapshot.emphasizedEdgeIds.has(pe.id)) {
+          dimmedEdgeIds.add(pe.id);
+        }
+      }
+    }
+
+    const plannedRoutes = planEdgeRoutesAndLabels({
+      edges: snapshot.edges,
+      nodeById: snapshot.nodeById,
+      emphasizedEdgeIds: snapshot.emphasizedEdgeIds,
+      dimmedEdgeIds,
+      zoom: viewport.zoom,
+      showLabels: viewport.zoom >= 0.34,
+      measureLabelWidth: (text, fontSize) =>
+        this.atlas.measureTextWidth(text, fontSize, 'bold'),
+    });
+
     // =========================================================================
     // Initialize sceneFBO with Background Dot Grid
     // =========================================================================
@@ -644,12 +676,12 @@ export class WebGlLiquidGlassRenderer {
     this.drawDotGrid(viewport, theme);
     this.enableAlphaBlend();
 
-    const executeDepthLayer = (layer: OpticalDepthScheduleLayer, isForeground: boolean) => {
+    const executeDepthLayer = (layer: OpticalDepthScheduleLayer) => {
       if (layer.edges.length > 0) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
         gl.viewport(0, 0, fbW, fbH);
         this.enableAlphaBlend();
-        this.drawEdgesBatch(layer.edges, snapshot, viewport, theme, timeSec, isForeground);
+        this.drawEdgesBatch(layer.edges, plannedRoutes, snapshot, viewport, theme, timeSec);
       }
       if (layer.solid.length > 0) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
@@ -670,12 +702,12 @@ export class WebGlLiquidGlassRenderer {
 
     // Band A: Resting hierarchy depth-by-depth (0 -> 1 -> 2 ...)
     for (const layer of schedule.restingLayers) {
-      executeDepthLayer(layer, false);
+      executeDepthLayer(layer);
     }
 
     // Band B: Elevated active hierarchy (hovered, selected, tensioned & descendants) depth-by-depth
     for (const layer of schedule.activeLayers) {
-      executeDepthLayer(layer, false);
+      executeDepthLayer(layer);
     }
 
     // Top-most emphasized edges (connected to hovered leaf, selected node/container, or MCP walkthrough)
@@ -683,7 +715,14 @@ export class WebGlLiquidGlassRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo!.fbo);
       gl.viewport(0, 0, fbW, fbH);
       this.enableAlphaBlend();
-      this.drawEdgesBatch(schedule.emphasizedEdges, snapshot, viewport, theme, timeSec, true);
+      this.drawEdgesBatch(
+        schedule.emphasizedEdges,
+        plannedRoutes,
+        snapshot,
+        viewport,
+        theme,
+        timeSec,
+      );
     }
 
     // Final composite blit -> Screen
@@ -949,11 +988,11 @@ export class WebGlLiquidGlassRenderer {
 
   private drawEdgesBatch(
     edges: AnimatedSceneSnapshot['edges'],
+    plannedRoutes: ReadonlyMap<string, PlannedEdgeRoute>,
     snapshot: AnimatedSceneSnapshot,
     viewport: Viewport,
     theme: ThemeColors,
     timeSec: number,
-    isForeground: boolean,
   ): void {
     if (edges.length === 0) return;
 
@@ -964,40 +1003,24 @@ export class WebGlLiquidGlassRenderer {
     const highlightNodeSet = snapshot.highlight ? new Set(snapshot.highlight.nodeIds) : null;
     const highlightEdgeSet = snapshot.highlight ? new Set(snapshot.highlight.edgeIds) : null;
 
-    const marginW = 160 / viewport.zoom;
+    const marginW = 180 / viewport.zoom;
     const minVisX = -viewport.x / viewport.zoom - marginW;
     const minVisY = -viewport.y / viewport.zoom - marginW;
     const maxVisX = (this.cssWidth - viewport.x) / viewport.zoom + marginW;
     const maxVisY = (this.cssHeight - viewport.y) / viewport.zoom + marginW;
 
     for (const pe of edges) {
-      const nFrom = snapshot.nodeById.get(pe.from);
-      const nTo = snapshot.nodeById.get(pe.to);
-      if (!nFrom || !nTo) continue;
+      const route = plannedRoutes.get(pe.id);
+      if (!route) continue;
 
-      const tuckFrom = isForeground ? 0 : Math.min(2.5, nFrom.width * 0.1);
-      const tuckTo = isForeground ? 0 : Math.min(2.5, nTo.width * 0.1);
-      const x0 = nFrom.worldX + nFrom.width - tuckFrom;
-      const y0 = nFrom.worldY + nFrom.height * 0.5;
-      const x3 = nTo.worldX + tuckTo;
-      const y3 = nTo.worldY + nTo.height * 0.5;
-
-      // Frustum cull offscreen Bezier splines
       if (
-        Math.max(x0, x3) < minVisX ||
-        Math.min(x0, x3) > maxVisX ||
-        Math.max(y0, y3) < minVisY ||
-        Math.min(y0, y3) > maxVisY
+        route.maxX < minVisX ||
+        route.minX > maxVisX ||
+        route.maxY < minVisY ||
+        route.minY > maxVisY
       ) {
         continue;
       }
-
-      const dx = Math.abs(x3 - x0);
-      const handleOffset = Math.max(38, Math.min(dx * 0.48, 220));
-      const x1 = x0 + handleOffset;
-      const y1 = y0;
-      const x2 = x3 - handleOffset;
-      const y2 = y3;
 
       const isHighlightEdge = Boolean(
         highlightEdgeSet &&
@@ -1039,36 +1062,33 @@ export class WebGlLiquidGlassRenderer {
         widthPx *= 0.62 + 0.38 * macroFactor;
       }
 
-      const base = this.edgeBuf.ensureCapacity(1);
+      let base = this.edgeBuf.ensureCapacity(route.segments.length);
       const d = this.edgeBuf.data;
-      d[base] = x0;
-      d[base + 1] = y0;
-      d[base + 2] = x1;
-      d[base + 3] = y1;
-      d[base + 4] = x2;
-      d[base + 5] = y2;
-      d[base + 6] = x3;
-      d[base + 7] = y3;
-      d[base + 8] = rgb[0];
-      d[base + 9] = rgb[1];
-      d[base + 10] = rgb[2];
-      d[base + 11] = alpha;
-      d[base + 12] = widthPx;
-      d[base + 13] = dashMode;
-      d[base + 14] = 0;
+      for (const seg of route.segments) {
+        d[base] = seg.x0;
+        d[base + 1] = seg.y0;
+        d[base + 2] = seg.x1;
+        d[base + 3] = seg.y1;
+        d[base + 4] = seg.x2;
+        d[base + 5] = seg.y2;
+        d[base + 6] = seg.x3;
+        d[base + 7] = seg.y3;
+        d[base + 8] = rgb[0];
+        d[base + 9] = rgb[1];
+        d[base + 10] = rgb[2];
+        d[base + 11] = alpha;
+        d[base + 12] = widthPx;
+        d[base + 13] = dashMode;
+        d[base + 14] = seg.capAndArcMeta;
+        base += EDGE_STRIDE;
+      }
 
-      // Render crisp edge label pill at Bezier midpoint when zoomed in enough to read
-      if (pe.label && viewport.zoom >= 0.34 && !isDimmed) {
-        const midX = 0.125 * x0 + 0.375 * x1 + 0.375 * x2 + 0.125 * x3;
-        const midY = 0.125 * y0 + 0.375 * y1 + 0.375 * y2 + 0.125 * y3;
-        const fontSize = 9.5;
-        const textW = this.atlas.measureTextWidth(pe.label, fontSize, 'bold');
-        const pillW = textW + 12;
-        const pillH = 17;
+      if (route.label && !isDimmed) {
+        const { text, cx, cy, textW, pillW, pillH, fontSize } = route.label;
 
         this.pushSolidRect({
-          x: midX - pillW * 0.5,
-          y: midY - pillH * 0.5,
+          x: cx - pillW * 0.5,
+          y: cy - pillH * 0.5,
           w: pillW,
           h: pillH,
           fillR: theme.cardElevated[0],
@@ -1088,9 +1108,9 @@ export class WebGlLiquidGlassRenderer {
 
         this.tempGlyphQuads.length = 0;
         this.atlas.layoutSingleLine({
-          text: pe.label,
-          x: midX - textW * 0.5,
-          y: midY - fontSize * 0.52,
+          text,
+          x: cx - textW * 0.5,
+          y: cy - fontSize * 0.52,
           maxWidth: textW + 4,
           fontSize,
           weight: 'bold',
