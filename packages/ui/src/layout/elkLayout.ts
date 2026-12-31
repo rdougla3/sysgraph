@@ -232,10 +232,17 @@ export async function computeSceneLayout(
   return { nodes: sceneNodes, edges: sceneEdges };
 }
 
+interface SiblingInternalEdge {
+  from: string;
+  to: string;
+  maxLabelLen: number;
+  weight: number;
+}
+
 function collectSiblingInternalEdges(
   subgraph: ProjectedSubgraph,
   pnMap: Map<string, ProjectedNode>,
-): Map<string | undefined, Array<{ from: string; to: string }>> {
+): Map<string | undefined, SiblingInternalEdge[]> {
   const ancestorChain = (id: string): string[] => {
     const chain: string[] = [];
     let cur: string | undefined = id;
@@ -248,8 +255,7 @@ function collectSiblingInternalEdges(
     return chain;
   };
 
-  const pairSetByParent = new Map<string | undefined, Set<string>>();
-  const out = new Map<string | undefined, Array<{ from: string; to: string }>>();
+  const edgeByParentAndPair = new Map<string | undefined, Map<string, SiblingInternalEdge>>();
 
   for (const e of subgraph.edges) {
     const chainA = ancestorChain(e.from);
@@ -269,17 +275,33 @@ function collectSiblingInternalEdges(
 
     const sharedParentId = divergeIdx === 0 ? undefined : chainA[divergeIdx - 1];
     const key = `${childFrom}->${childTo}`;
-    let seen = pairSetByParent.get(sharedParentId);
-    if (!seen) {
-      seen = new Set();
-      pairSetByParent.set(sharedParentId, seen);
+    const labelLen = e.label ? e.label.length : 0;
+
+    let mapForParent = edgeByParentAndPair.get(sharedParentId);
+    if (!mapForParent) {
+      mapForParent = new Map();
+      edgeByParentAndPair.set(sharedParentId, mapForParent);
     }
-    if (!seen.has(key)) {
-      seen.add(key);
-      const list = out.get(sharedParentId) ?? [];
-      list.push({ from: childFrom, to: childTo });
-      out.set(sharedParentId, list);
+    const existing = mapForParent.get(key);
+    if (!existing) {
+      mapForParent.set(key, {
+        from: childFrom,
+        to: childTo,
+        maxLabelLen: labelLen,
+        weight: e.weight ?? 1,
+      });
+    } else {
+      existing.maxLabelLen = Math.max(existing.maxLabelLen, labelLen);
+      existing.weight += e.weight ?? 1;
     }
+  }
+
+  const out = new Map<string | undefined, SiblingInternalEdge[]>();
+  for (const [pid, pairMap] of edgeByParentAndPair.entries()) {
+    const list = Array.from(pairMap.values()).sort(
+      (a, b) => b.weight - a.weight || a.from.localeCompare(b.from) || a.to.localeCompare(b.to),
+    );
+    out.set(pid, list);
   }
 
   return out;
@@ -288,12 +310,36 @@ function collectSiblingInternalEdges(
 async function layoutContainerChildrenCached(
   containerId: string,
   children: PositionedSubtree[],
-  internalEdges: Array<{ from: string; to: string }>,
+  internalEdges: SiblingInternalEdge[],
   includeContainerPadding: boolean,
 ): Promise<CachedContainerBox> {
+  const maxLabelLen = internalEdges.reduce((m, e) => Math.max(m, e.maxLabelLen), 0);
+  const directedSet = new Set(internalEdges.map((e) => `${e.from}->${e.to}`));
+  const hasBidirectionalPair = internalEdges.some((e) => directedSet.has(`${e.to}->${e.from}`));
+
+  const baseNodeNode = includeContainerPadding ? 22 : 34;
+  // Give a clean horizontal return channel between vertically stacked siblings when a bidirectional loop exists
+  const nodeNodeSpacing = hasBidirectionalPair
+    ? includeContainerPadding
+      ? 38
+      : 48
+    : baseNodeNode;
+
+  const baseBetweenLayers = includeContainerPadding ? 42 : 72;
+  const betweenLayersSpacing =
+    maxLabelLen > 0
+      ? Math.max(
+          baseBetweenLayers,
+          Math.min(
+            includeContainerPadding ? 152 : 180,
+            Math.round(Math.min(maxLabelLen, 26) * 5.8 + 42),
+          ),
+        )
+      : baseBetweenLayers;
+
   const childSig = children.map((c) => `${c.id}:${c.width}x${c.height}`).join(',');
   const edgeSig = internalEdges.map((e) => `${e.from}>${e.to}`).join(',');
-  const cacheKey = `${containerId}|${includeContainerPadding ? 1 : 0}|${childSig}|${edgeSig}`;
+  const cacheKey = `${containerId}|${includeContainerPadding ? 1 : 0}|${nodeNodeSpacing}:${betweenLayersSpacing}|${childSig}|${edgeSig}`;
 
   const hit = containerLayoutCache.get(cacheKey);
   if (hit) return hit;
@@ -332,8 +378,8 @@ async function layoutContainerChildrenCached(
         'elk.direction': 'RIGHT',
         'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
         'elk.padding': '[top=0,left=0,bottom=0,right=0]',
-        'elk.spacing.nodeNode': includeContainerPadding ? '22' : '34',
-        'elk.layered.spacing.nodeNodeBetweenLayers': includeContainerPadding ? '42' : '72',
+        'elk.spacing.nodeNode': String(nodeNodeSpacing),
+        'elk.layered.spacing.nodeNodeBetweenLayers': String(betweenLayersSpacing),
       },
       children: elkTargetChildren.map((c) => ({
         id: c.id,
